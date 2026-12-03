@@ -1,0 +1,365 @@
+//! Headless render of the demo through the same `Raster`/`TileGrid` as the terminal path:
+//! PNG, accesskit widget rectangles, scripted clicks, and a raster benchmark.
+//!
+//! `render_png [--size WxH] [--ppp P] [--frames N] [--click LABEL|role=ROLE]… [--out F.png]
+//!             [--rects F.tsv] [--bench]`
+
+#[path = "demo/demo_app.rs"]
+mod demo_app;
+
+use std::io::Write as _;
+use std::time::Instant;
+
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, vec2};
+use etui_core::Geometry;
+use etui_kitty::damage::{DirtySet, TileGrid};
+use etui_kitty::raster::{Raster, ms};
+use etui_kitty::transport::zlib1;
+
+/// Simulated seconds per frame: long enough that egui animations finish in a frame or two.
+const DT: f64 = 0.25;
+
+struct Args {
+    w: u32,
+    h: u32,
+    ppp: f32,
+    frames: usize,
+    clicks: Vec<String>,
+    out: Option<String>,
+    rects: Option<String>,
+    bench: bool,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        w: 1280,
+        h: 798,
+        ppp: 19.0 / 17.0,
+        frames: 3,
+        clicks: Vec::new(),
+        out: None,
+        rects: None,
+        bench: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = || it.next().unwrap_or_else(|| panic!("{arg} needs a value"));
+        match arg.as_str() {
+            "--size" => {
+                let v = val();
+                let (w, h) = v.split_once('x').expect("--size WxH");
+                a.w = w.parse().unwrap();
+                a.h = h.parse().unwrap();
+            }
+            "--ppp" => a.ppp = val().parse().unwrap(),
+            "--frames" => a.frames = val().parse().unwrap(),
+            "--click" => a.clicks.push(val()),
+            "--out" => a.out = Some(val()),
+            "--rects" => a.rects = Some(val()),
+            "--bench" => a.bench = true,
+            other => panic!("unknown argument {other}"),
+        }
+    }
+    a
+}
+
+/// Cell size used for a headless canvas: kitty's 10×19 at ppp 19/17, else ~17·ppp tall.
+fn geometry(w: u32, h: u32, ppp: f32) -> Geometry {
+    let (cw, ch) = if (ppp - 19.0 / 17.0).abs() < 0.01 {
+        (10, 19)
+    } else {
+        let ch = (17.0 * ppp).round() as u32;
+        (((ch as f32) * 10.0 / 19.0).round() as u32, ch)
+    };
+    Geometry::from_cells(w / cw, h / ch, cw, ch, ppp)
+}
+
+#[derive(Clone)]
+struct WidgetRect {
+    role: String,
+    label: String,
+    /// Canvas pixels.
+    rect: Rect,
+}
+
+struct Headless {
+    ctx: egui::Context,
+    app: demo_app::DemoApp,
+    raster: Raster,
+    grid: TileGrid,
+    dirty: DirtySet,
+    g: Geometry,
+    frame: u64,
+    rects: Vec<WidgetRect>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct FrameStats {
+    ui: f64,
+    tess: f64,
+    raster: f64,
+    hash: f64,
+    idle: bool,
+}
+
+impl Headless {
+    fn new(g: Geometry, accesskit: bool) -> Self {
+        let ctx = egui::Context::default();
+        if accesskit {
+            ctx.enable_accesskit();
+        }
+        let mut raster = Raster::new();
+        raster.resize(g.canvas_w as usize, g.canvas_h as usize);
+        let grid = TileGrid::new(&g, etui_kitty::TILE_TARGET_PX);
+        let dirty = DirtySet::new(grid.tiles.len());
+        Self {
+            ctx,
+            app: demo_app::DemoApp::default(),
+            raster,
+            grid,
+            dirty,
+            g,
+            frame: 0,
+            rects: Vec::new(),
+        }
+    }
+
+    fn step(&mut self, events: Vec<Event>) -> FrameStats {
+        let ppp = self.g.native_ppp;
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(self.g.canvas_w as f32, self.g.canvas_h as f32) / ppp,
+            )),
+            time: Some(self.frame as f64 * DT),
+            max_texture_side: Some(8192),
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(ppp);
+        self.frame += 1;
+        let t = Instant::now();
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(raw, |ui| app.ui(ui));
+        let ui = ms(t.elapsed());
+        if let Some(upd) = out.platform_output.accesskit_update.take() {
+            self.rects = widget_rects(&upd, ppp);
+        }
+        let idle = out
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .is_none_or(|v| v.repaint_delay == std::time::Duration::MAX);
+        let (tess, raster) = self.raster.render(&self.ctx, &mut out);
+        let (hash, _changed) = self.grid.update(self.raster.bytes(), &mut self.dirty);
+        FrameStats {
+            ui,
+            tess,
+            raster,
+            hash,
+            idle,
+        }
+    }
+
+    /// Steps without input until egui stops asking for repaints (at most `max` frames).
+    fn settle(&mut self, max: usize) -> usize {
+        for i in 0..max {
+            if self.step(Vec::new()).idle {
+                return i + 1;
+            }
+        }
+        max
+    }
+
+    /// `label` matches a widget's accesskit label, or `role=Role` its role (topmost first).
+    fn center_of(&self, label: &str) -> Pos2 {
+        let r = self
+            .rects
+            .iter()
+            .filter(|r| match label.strip_prefix("role=") {
+                Some(role) => r.role == role,
+                None => r.label == label,
+            })
+            .min_by(|a, b| {
+                (a.rect.min.y, a.rect.min.x)
+                    .partial_cmp(&(b.rect.min.y, b.rect.min.x))
+                    .unwrap()
+            })
+            .unwrap_or_else(|| panic!("no widget matching {label:?}"));
+        (r.rect.center().to_vec2() / self.g.native_ppp).to_pos2()
+    }
+
+    fn click(&mut self, label: &str) {
+        let pos = self.center_of(label);
+        let btn = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.step(vec![Event::PointerMoved(pos), btn(true)]);
+        self.step(vec![btn(false)]);
+        // Let whatever the click opened (popups, windows) show up in the next tree update.
+        self.step(Vec::new());
+    }
+
+    /// zlib-1 and raw bytes for the currently dirty tiles (clears the set).
+    fn drain_dirty_bytes(&mut self) -> (usize, usize, usize) {
+        let dirty = self.dirty.take();
+        let mut scratch = Vec::new();
+        let (mut z, mut raw) = (0, 0);
+        for &i in &dirty {
+            self.grid.copy_tile(i, self.raster.bytes(), &mut scratch);
+            raw += scratch.len();
+            z += zlib1(&scratch).len();
+        }
+        (dirty.len(), raw, z)
+    }
+}
+
+fn widget_rects(upd: &egui::accesskit::TreeUpdate, ppp: f32) -> Vec<WidgetRect> {
+    let ppp = ppp as f64;
+    upd.nodes
+        .iter()
+        .filter_map(|(_id, node)| {
+            let b = node.bounds()?;
+            Some(WidgetRect {
+                role: format!("{:?}", node.role()),
+                label: node.label().unwrap_or("").replace(['\t', '\n'], " "),
+                rect: Rect::from_min_max(
+                    Pos2::new((b.x0 * ppp) as f32, (b.y0 * ppp) as f32),
+                    Pos2::new((b.x1 * ppp) as f32, (b.y1 * ppp) as f32),
+                ),
+            })
+        })
+        .collect()
+}
+
+fn main() {
+    let a = parse_args();
+    if a.bench {
+        bench();
+        return;
+    }
+    let g = geometry(a.w, a.h, a.ppp);
+    let mut hl = Headless::new(g, true);
+    let s = hl.step(Vec::new());
+    eprintln!(
+        "frame 0: run_ui {:.2}ms tess {:.2}ms raster {:.2}ms hash {:.2}ms",
+        s.ui, s.tess, s.raster, s.hash
+    );
+    for label in &a.clicks {
+        hl.click(label);
+        eprintln!("clicked {label:?}");
+    }
+    for _ in 1..a.frames.max(1) {
+        hl.step(Vec::new());
+    }
+    let n = hl.settle(20);
+    eprintln!("settled after {n} frames; {} frames total", hl.frame);
+    if let Some(path) = &a.rects {
+        mkdir_for(path);
+        let mut f = std::fs::File::create(path).unwrap();
+        let mut rects = hl.rects.clone();
+        rects.sort_by(|a, b| {
+            (a.rect.min.y, a.rect.min.x)
+                .partial_cmp(&(b.rect.min.y, b.rect.min.x))
+                .unwrap()
+        });
+        for r in &rects {
+            writeln!(
+                f,
+                "{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}",
+                r.role, r.label, r.rect.min.x, r.rect.min.y, r.rect.max.x, r.rect.max.y
+            )
+            .unwrap();
+        }
+        eprintln!("wrote {} rects to {path}", rects.len());
+    }
+    if let Some(path) = &a.out {
+        write_png(path, hl.raster.bytes(), g.canvas_w, g.canvas_h);
+        eprintln!("wrote {path} ({}x{})", g.canvas_w, g.canvas_h);
+    }
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+fn bench() {
+    println!(
+        "| canvas | ppp | tiles | first frame: run_ui + raster | run_ui | tessellate | raster | xxh3 hash | hover: frames | hover: dirty tiles | hover: raw bytes | hover: zlib-1 bytes |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for (w, h, ppp) in [
+        (1280, 798, 19.0 / 17.0),
+        (1920, 1080, 1.0),
+        (3840, 2160, 2.0),
+    ] {
+        let g = geometry(w, h, ppp);
+        // Widget rectangles from an accesskit-enabled run; timings from a plain one.
+        let reset = {
+            let mut probe = Headless::new(g, true);
+            probe.step(Vec::new());
+            probe.step(Vec::new());
+            probe.center_of("Reset")
+        };
+        let mut hl = Headless::new(g, false);
+        let first = hl.step(Vec::new());
+        hl.settle(20);
+        hl.dirty.take();
+        // Empty panel area below the widgets (no hover effects there).
+        let away = Pos2::new(reset.x, 0.9 * g.canvas_h as f32 / ppp);
+        let (mut ui, mut tess, mut raster, mut hash) = (vec![], vec![], vec![], vec![]);
+        let (mut frames, mut tiles, mut raw, mut z) = (vec![], vec![], vec![], vec![]);
+        for i in 0..20 {
+            let pos = if i % 2 == 0 { reset } else { away };
+            let s = hl.step(vec![Event::PointerMoved(pos)]);
+            let n = 1 + hl.settle(20);
+            ui.push(s.ui);
+            tess.push(s.tess);
+            raster.push(s.raster);
+            hash.push(s.hash);
+            let (t, r, zz) = hl.drain_dirty_bytes();
+            frames.push(n as f64);
+            tiles.push(t as f64);
+            raw.push(r as f64);
+            z.push(zz as f64);
+        }
+        println!(
+            "| {}×{} | {:.4} | {} | {:.2} + {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.0} | {:.0} | {:.0} | {:.0} |",
+            g.canvas_w,
+            g.canvas_h,
+            ppp,
+            hl.grid.tiles.len(),
+            first.ui,
+            first.raster,
+            median(ui),
+            median(tess),
+            median(raster),
+            median(hash),
+            median(frames),
+            median(tiles),
+            median(raw),
+            median(z),
+        );
+    }
+}
+
+fn mkdir_for(path: &str) {
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+}
+
+fn write_png(path: &str, rgba: &[u8], w: u32, h: u32) {
+    mkdir_for(path);
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(rgba).unwrap();
+}

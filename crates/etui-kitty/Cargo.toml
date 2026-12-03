@@ -1,0 +1,33 @@
+[package]
+name = "etui-kitty"
+version = "0.1.0"
+description = "Run egui apps in the kitty terminal, drawn with the kitty graphics protocol"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+# Not on crates.io yet: the public API is not settled.
+publish = false
+
+[dependencies]
+etui-core.workspace = true
+egui.workspace = true
+hdrshot-egui-backend.workspace = true
+xxhash-rust.workspace = true
+base64.workspace = true
+flate2.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+# For the egui_demo example: egui's demo, its SVG loader, and emoji glyphs.
+egui_demo_lib.workspace = true
+egui_extras.workspace = true
+egui = { workspace = true, features = ["monochrome_emoji_fonts"] }
+
+[[example]]
+name = "demo"
+path = "examples/demo/main.rs"

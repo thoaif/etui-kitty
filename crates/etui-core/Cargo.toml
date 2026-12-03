@@ -1,0 +1,19 @@
+[package]
+name = "etui-core"
+version = "0.1.0"
+description = "Terminal session, input parsing and frame loop for running egui in a terminal"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+# Not on crates.io yet: the public API is not settled.
+publish = false
+
+[dependencies]
+egui.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+base64.workspace = true

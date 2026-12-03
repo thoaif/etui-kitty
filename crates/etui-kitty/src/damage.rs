@@ -1,0 +1,196 @@
+//! Cell-aligned tiles with per-tile xxh3 hashes; a `DirtySet` that accumulates until encode.
+
+use std::time::Instant;
+
+use etui_core::Geometry;
+use xxhash_rust::xxh3::Xxh3;
+
+#[derive(Clone, Debug)]
+pub struct Tile {
+    /// kitty image id (1-based tile index).
+    pub id: u32,
+    /// Top-left cell (0-based).
+    pub cell_col: u32,
+    pub cell_row: u32,
+    /// Pixel rect in the canvas.
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub hash: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TileGrid {
+    pub tiles: Vec<Tile>,
+    /// Tile size in cells.
+    pub tile_cols: u32,
+    pub tile_rows: u32,
+    /// Canvas width in pixels (the framebuffer stride).
+    pub stride: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DirtySet {
+    bits: Vec<bool>,
+    count: usize,
+}
+
+impl DirtySet {
+    pub fn new(n: usize) -> Self {
+        Self {
+            bits: vec![false; n],
+            count: 0,
+        }
+    }
+    pub fn mark(&mut self, i: usize) {
+        if !self.bits[i] {
+            self.bits[i] = true;
+            self.count += 1;
+        }
+    }
+    pub fn mark_all(&mut self) {
+        self.bits.fill(true);
+        self.count = self.bits.len();
+    }
+    pub fn len(&self) -> usize {
+        self.count
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    /// Dirty indices in order; clears the set.
+    pub fn take(&mut self) -> Vec<usize> {
+        let v = (0..self.bits.len()).filter(|&i| self.bits[i]).collect();
+        self.bits.fill(false);
+        self.count = 0;
+        v
+    }
+}
+
+impl TileGrid {
+    pub fn new(g: &Geometry, target_px: u32) -> Self {
+        let tile_cols = ((target_px as f32 / g.cell_w as f32).round() as u32).max(1);
+        let tile_rows = ((target_px as f32 / g.cell_h as f32).round() as u32).max(1);
+        let mut tiles = Vec::new();
+        for row in (0..g.rows).step_by(tile_rows as usize) {
+            for col in (0..g.cols).step_by(tile_cols as usize) {
+                let wc = tile_cols.min(g.cols - col);
+                let hc = tile_rows.min(g.rows - row);
+                tiles.push(Tile {
+                    id: tiles.len() as u32 + 1,
+                    cell_col: col,
+                    cell_row: row,
+                    x: (col * g.cell_w) as usize,
+                    y: (row * g.cell_h) as usize,
+                    w: (wc * g.cell_w) as usize,
+                    h: (hc * g.cell_h) as usize,
+                    hash: 0,
+                });
+            }
+        }
+        Self {
+            tiles,
+            tile_cols,
+            tile_rows,
+            stride: g.canvas_w as usize,
+        }
+    }
+
+    /// Re-hashes every tile of `fb` (RGBA bytes), marking changed ones dirty.
+    /// Returns `(hash_ms, changed)`.
+    pub fn update(&mut self, fb: &[u8], dirty: &mut DirtySet) -> (f64, usize) {
+        let t = Instant::now();
+        let mut changed = 0;
+        let stride = self.stride;
+        for (i, tile) in self.tiles.iter_mut().enumerate() {
+            let mut st = Xxh3::new();
+            for y in tile.y..tile.y + tile.h {
+                let start = (y * stride + tile.x) * 4;
+                st.update(&fb[start..start + tile.w * 4]);
+            }
+            let h = st.digest();
+            if h != tile.hash {
+                tile.hash = h;
+                dirty.mark(i);
+                changed += 1;
+            }
+        }
+        (t.elapsed().as_secs_f64() * 1e3, changed)
+    }
+
+    /// Forget all hashes so the next `update` marks every tile dirty.
+    pub fn invalidate(&mut self) {
+        for t in &mut self.tiles {
+            t.hash = 0;
+        }
+    }
+
+    /// Copies tile `i`'s rows out of `fb` into `out` (cleared first), tightly packed.
+    pub fn copy_tile(&self, i: usize, fb: &[u8], out: &mut Vec<u8>) {
+        let t = &self.tiles[i];
+        out.clear();
+        out.reserve(t.w * t.h * 4);
+        for y in t.y..t.y + t.h {
+            let start = (y * self.stride + t.x) * 4;
+            out.extend_from_slice(&fb[start..start + t.w * 4]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geom() -> Geometry {
+        Geometry::from_cells(128, 42, 10, 19, 19.0 / 17.0)
+    }
+
+    #[test]
+    fn grid_1280x798() {
+        let g = TileGrid::new(&geom(), 128);
+        assert_eq!((g.tile_cols, g.tile_rows), (13, 7));
+        assert_eq!(g.tiles.len(), 60);
+        assert_eq!((g.tiles[0].w, g.tiles[0].h), (130, 133));
+        // Last column is clipped to the 11 remaining cells; last row is a full 7 cells.
+        let last = g.tiles.last().unwrap();
+        assert_eq!((last.x, last.w), (1170, 110));
+        assert_eq!((last.y, last.h), (665, 133));
+        assert_eq!(last.y + last.h, 798);
+        let area: usize = g.tiles.iter().map(|t| t.w * t.h).sum();
+        assert_eq!(area, 1280 * 798);
+    }
+
+    #[test]
+    fn one_pixel_one_tile() {
+        let mut g = TileGrid::new(&geom(), 128);
+        let mut fb = vec![30u8; 1280 * 798 * 4];
+        let mut d = DirtySet::new(g.tiles.len());
+        let (_, changed) = g.update(&fb, &mut d);
+        assert_eq!(changed, 60);
+        assert_eq!(d.take().len(), 60);
+        fb[(500 * 1280 + 700) * 4] = 255;
+        let (_, changed) = g.update(&fb, &mut d);
+        assert_eq!(changed, 1);
+        let dirty = d.take();
+        assert_eq!(dirty.len(), 1);
+        let t = &g.tiles[dirty[0]];
+        assert!(t.x <= 700 && 700 < t.x + t.w && t.y <= 500 && 500 < t.y + t.h);
+        // Unchanged frame → nothing.
+        assert_eq!(g.update(&fb, &mut d).1, 0);
+        g.invalidate();
+        assert_eq!(g.update(&fb, &mut d).1, 60);
+    }
+
+    #[test]
+    fn copy_tile_packs_rows() {
+        let g = TileGrid::new(&Geometry::from_cells(4, 2, 2, 2, 1.0), 4);
+        assert_eq!(g.tiles.len(), 2);
+        let fb: Vec<u8> = (0..8 * 4 * 4).map(|i| i as u8).collect();
+        let mut out = Vec::new();
+        g.copy_tile(1, &fb, &mut out);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        assert_eq!(&out[..16], &fb[16..32]);
+        assert_eq!(&out[16..32], &fb[48..64]);
+    }
+}
