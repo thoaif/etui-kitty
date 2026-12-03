@@ -10,7 +10,7 @@ This is egui's own demo app, unmodified, running in a kitty window
 ([full-size still](docs/screenshots/egui-demo.png)). The clip was recorded in real time.
 
 > **Status: early.** It works well in kitty on Linux, which is the only setup it has been
-> tested on. The API will change, and it is not on crates.io yet.
+> tested on. The API will change.
 
 ## Quick start
 
@@ -52,11 +52,11 @@ fn main() -> std::io::Result<()> {
 
 ![The hello example's source next to the running app, in two panes of one kitty window](docs/screenshots/hello.png)
 
-Until the crates are published, depend on them from git. egui must be 0.37:
+Add it to your project. egui must be 0.37:
 
 ```toml
 [dependencies]
-etui-kitty = { git = "https://github.com/thoaif/etui-kitty" }
+etui-kitty = "0.1"
 egui = "0.37"
 ```
 

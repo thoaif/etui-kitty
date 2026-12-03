@@ -9,8 +9,6 @@ repository.workspace = true
 readme = "../../README.md"
 keywords.workspace = true
 categories.workspace = true
-# Not on crates.io yet: the public API is not settled.
-publish = false
 
 [dependencies]
 egui.workspace = true
