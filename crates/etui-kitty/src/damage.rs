@@ -1,4 +1,7 @@
 //! Cell-aligned tiles with per-tile xxh3 hashes; a `DirtySet` that accumulates until encode.
+//!
+//! The same grid is the unit of redrawing: a pass marks the tiles its changes can reach,
+//! and only those are rasterised and hashed again.
 
 use std::time::Instant;
 
@@ -20,12 +23,28 @@ pub struct Tile {
     pub hash: u64,
 }
 
+/// A rectangle of canvas pixels, `x0..x1` by `y0..y1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PxRect {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TileGrid {
+    /// Row by row: tile `(tx, ty)` is `tiles[ty * nx + tx]`.
     pub tiles: Vec<Tile>,
     /// Tile size in cells.
     pub tile_cols: u32,
     pub tile_rows: u32,
+    /// Tiles per row and per column.
+    pub nx: usize,
+    pub ny: usize,
+    /// Size in pixels of a tile that is not cut off by the canvas edge.
+    pub tile_w: usize,
+    pub tile_h: usize,
     /// Canvas width in pixels (the framebuffer stride).
     pub stride: usize,
 }
@@ -53,6 +72,17 @@ impl DirtySet {
         self.bits.fill(true);
         self.count = self.bits.len();
     }
+    pub fn contains(&self, i: usize) -> bool {
+        self.bits[i]
+    }
+    pub fn clear(&mut self) {
+        self.bits.fill(false);
+        self.count = 0;
+    }
+    /// Marked indices in order.
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.bits.len()).filter(|&i| self.bits[i])
+    }
     pub fn len(&self) -> usize {
         self.count
     }
@@ -61,9 +91,8 @@ impl DirtySet {
     }
     /// Dirty indices in order; clears the set.
     pub fn take(&mut self) -> Vec<usize> {
-        let v = (0..self.bits.len()).filter(|&i| self.bits[i]).collect();
-        self.bits.fill(false);
-        self.count = 0;
+        let v = self.iter().collect();
+        self.clear();
         v
     }
 }
@@ -93,6 +122,10 @@ impl TileGrid {
             tiles,
             tile_cols,
             tile_rows,
+            nx: g.cols.div_ceil(tile_cols) as usize,
+            ny: g.rows.div_ceil(tile_rows) as usize,
+            tile_w: (tile_cols * g.cell_w) as usize,
+            tile_h: (tile_rows * g.cell_h) as usize,
             stride: g.canvas_w as usize,
         }
     }
@@ -100,10 +133,31 @@ impl TileGrid {
     /// Re-hashes every tile of `fb` (RGBA bytes), marking changed ones dirty.
     /// Returns `(hash_ms, changed)`.
     pub fn update(&mut self, fb: &[u8], dirty: &mut DirtySet) -> (f64, usize) {
+        self.rehash(0..self.tiles.len(), fb, dirty)
+    }
+
+    /// Like `update`, for the tiles in `which` only: the others are known not to have
+    /// changed.
+    pub fn update_marked(
+        &mut self,
+        which: &DirtySet,
+        fb: &[u8],
+        dirty: &mut DirtySet,
+    ) -> (f64, usize) {
+        self.rehash(which.iter(), fb, dirty)
+    }
+
+    fn rehash(
+        &mut self,
+        which: impl Iterator<Item = usize>,
+        fb: &[u8],
+        dirty: &mut DirtySet,
+    ) -> (f64, usize) {
         let t = Instant::now();
         let mut changed = 0;
         let stride = self.stride;
-        for (i, tile) in self.tiles.iter_mut().enumerate() {
+        for i in which {
+            let tile = &mut self.tiles[i];
             let mut st = Xxh3::new();
             for y in tile.y..tile.y + tile.h {
                 let start = (y * stride + tile.x) * 4;
@@ -117,6 +171,76 @@ impl TileGrid {
             }
         }
         (t.elapsed().as_secs_f64() * 1e3, changed)
+    }
+
+    /// Marks every tile that `r` touches.
+    pub fn mark_px(&self, r: PxRect, set: &mut DirtySet) {
+        if r.x0 >= r.x1 || r.y0 >= r.y1 || self.tiles.is_empty() {
+            return;
+        }
+        let tx1 = ((r.x1 - 1) / self.tile_w).min(self.nx - 1);
+        let ty1 = ((r.y1 - 1) / self.tile_h).min(self.ny - 1);
+        for ty in r.y0 / self.tile_h..=ty1 {
+            for tx in r.x0 / self.tile_w..=tx1 {
+                set.mark(ty * self.nx + tx);
+            }
+        }
+    }
+
+    /// The marked tiles as rectangles that do not overlap. With more than `max` of them,
+    /// `set` grows to its bounding box and that one rectangle is returned.
+    pub fn regions(&self, set: &mut DirtySet, max: usize) -> Vec<PxRect> {
+        let (nx, ny) = (self.nx, self.ny);
+        let px = |tx0: usize, ty0: usize, tx1: usize, ty1: usize| {
+            let (a, b) = (&self.tiles[ty0 * nx + tx0], &self.tiles[ty1 * nx + tx1]);
+            PxRect {
+                x0: a.x,
+                y0: a.y,
+                x1: b.x + b.w,
+                y1: b.y + b.h,
+            }
+        };
+        let mut out = Vec::new();
+        let mut taken = vec![false; nx * ny];
+        // Bounding box in tiles: (tx0, ty0, tx1, ty1), inclusive.
+        let mut bbox = (nx, ny, 0, 0);
+        for ty in 0..ny {
+            for tx in 0..nx {
+                let free = |x: usize, y: usize| set.contains(y * nx + x) && !taken[y * nx + x];
+                if !free(tx, ty) {
+                    continue;
+                }
+                // Grow right, then down for as long as the whole run is marked.
+                let mut x1 = tx;
+                while x1 + 1 < nx && free(x1 + 1, ty) {
+                    x1 += 1;
+                }
+                let mut y1 = ty;
+                while y1 + 1 < ny && (tx..=x1).all(|x| free(x, y1 + 1)) {
+                    y1 += 1;
+                }
+                for y in ty..=y1 {
+                    taken[y * nx + tx..=y * nx + x1].fill(true);
+                }
+                bbox = (
+                    bbox.0.min(tx),
+                    bbox.1.min(ty),
+                    bbox.2.max(x1),
+                    bbox.3.max(y1),
+                );
+                out.push(px(tx, ty, x1, y1));
+            }
+        }
+        if out.len() > max {
+            let (tx0, ty0, tx1, ty1) = bbox;
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    set.mark(ty * nx + tx);
+                }
+            }
+            return vec![px(tx0, ty0, tx1, ty1)];
+        }
+        out
     }
 
     /// Forget all hashes so the next `update` marks every tile dirty.
@@ -180,6 +304,77 @@ mod tests {
         assert_eq!(g.update(&fb, &mut d).1, 0);
         g.invalidate();
         assert_eq!(g.update(&fb, &mut d).1, 60);
+    }
+
+    fn px(x0: usize, y0: usize, x1: usize, y1: usize) -> PxRect {
+        PxRect { x0, y0, x1, y1 }
+    }
+
+    #[test]
+    fn mark_px_marks_every_tile_touched() {
+        // 10 × 6 tiles of 130 × 133 px; the last column is 110 px wide.
+        let g = TileGrid::new(&geom(), 128);
+        assert_eq!((g.nx, g.ny, g.tile_w, g.tile_h), (10, 6, 130, 133));
+        let mut set = DirtySet::new(g.tiles.len());
+        let mut marked = |r: PxRect| {
+            g.mark_px(r, &mut set);
+            set.take()
+        };
+        // The first pixel of tile (1, 2), and the last pixel of tile (0, 0).
+        assert_eq!(marked(px(130, 266, 131, 267)), [21]);
+        assert_eq!(marked(px(129, 132, 130, 133)), [0]);
+        // Two pixels each way across a corner: four tiles.
+        assert_eq!(marked(px(129, 132, 131, 134)), [0, 1, 10, 11]);
+        // Sticking out of the canvas, outside it, and empty.
+        assert_eq!(marked(px(1279, 797, 5000, 5000)), [59]);
+        assert_eq!(marked(px(4000, 0, 5000, 10)), []);
+        assert_eq!(marked(px(5, 5, 5, 9)), []);
+    }
+
+    #[test]
+    fn regions_are_the_marked_tiles_as_rectangles() {
+        let g = TileGrid::new(&geom(), 128);
+        let mut set = DirtySet::new(g.tiles.len());
+        // An L in the top left corner, and tile (5, 3) on its own.
+        for i in [0, 1, 10, 35] {
+            set.mark(i);
+        }
+        assert_eq!(
+            g.regions(&mut set, 16),
+            [
+                px(0, 0, 260, 133),
+                px(0, 133, 130, 266),
+                px(650, 399, 780, 532)
+            ]
+        );
+        assert_eq!(set.len(), 4, "few enough regions: the set is left alone");
+        // Too many: one bounding box, and the set grows to it.
+        assert_eq!(g.regions(&mut set, 2), [px(0, 0, 780, 532)]);
+        assert_eq!(set.len(), 6 * 4);
+        // Everything is one rectangle, whatever the size of the tiles at the edge.
+        set.mark_all();
+        assert_eq!(g.regions(&mut set, 16), [px(0, 0, 1280, 798)]);
+        set.clear();
+        assert_eq!(g.regions(&mut set, 16), []);
+    }
+
+    #[test]
+    fn update_marked_hashes_the_marked_tiles_only() {
+        let mut g = TileGrid::new(&geom(), 128);
+        let mut fb = vec![30u8; 1280 * 798 * 4];
+        let mut d = DirtySet::new(g.tiles.len());
+        g.update(&fb, &mut d);
+        d.take();
+        // The first and the last tile change; only the last is looked at.
+        fb[0] = 1;
+        *fb.last_mut().unwrap() = 1;
+        let mut which = DirtySet::new(g.tiles.len());
+        which.mark(59);
+        assert_eq!(g.update_marked(&which, &fb, &mut d).1, 1);
+        assert_eq!(d.take(), [59]);
+        // The first tile's change is still there to be found.
+        assert_eq!(g.update(&fb, &mut d).1, 1);
+        assert_eq!(d.take(), [0]);
     }
 
     #[test]

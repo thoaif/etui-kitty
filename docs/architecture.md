@@ -1,18 +1,21 @@
 # How etui-kitty works
 
 etui-kitty runs an egui app inside the kitty terminal. It rasterises egui on the CPU at the
-terminal's pixel size, finds the parts of the picture that changed, and sends only those to
-kitty as images.
+terminal's pixel size, redraws only the parts of the picture that changed, and sends only
+those to kitty as images.
 
 ```
 your UI: FnMut(&mut egui::Ui), or an App
    │  ctx.run_ui(RawInput)                       etui-core   driver.rs
    ▼
 egui::FullOutput (shapes, textures, platform output)
+   │  compare with the shapes drawn last         etui-kitty  canvas.rs
+   ▼
+tiles to redraw
    │  tessellate, rasterise on the CPU           etui-kitty  raster.rs
    ▼
 RGBA framebuffer, as large as the terminal's text area
-   │  hash cell-aligned tiles, compare           etui-kitty  damage.rs
+   │  hash the redrawn tiles, compare            etui-kitty  damage.rs
    ▼
 dirty tiles
    │  one kitty image per tile                   etui-kitty  encode.rs, transport.rs
@@ -175,22 +178,65 @@ A backend implements `etui_core::Renderer`:
 
 ### Rasterising
 
-`raster.rs` wraps [`hdrshot-egui-backend`], a CPU renderer for egui. Each pass fills the
+`raster.rs` wraps [`hdrshot-egui-backend`], a CPU renderer for egui. A redraw fills the
 framebuffer with the panel colour (or the underlay, below) and draws egui's tessellated
 shapes over it. The result is opaque premultiplied RGBA, which is what kitty's `f=32`
 expects.
 
-A pass is skipped before rasterising when it cannot change the picture: the shapes, the
-scale and the underlay generation are the same as last time, and no texture changed. egui
-asks for several follow-up passes after most input, and nearly all of them end here.
-
 [`hdrshot-egui-backend`]: https://crates.io/crates/hdrshot-egui-backend
+
+### Partial redraw
+
+egui hands over every shape on every pass and does not say what changed. `canvas.rs` keeps
+the shapes it drew last and compares the new list with them:
+
+1. Shapes that are equal at the start and at the end of both lists are left out. What
+   remains in the middle is paired by position when nothing was added or removed, and is
+   taken as changed altogether otherwise.
+2. Each changed shape, old and new, marks the tiles it can reach: its clip rectangle
+   intersected with its bounds, plus a margin for anti-aliasing.
+3. The marked tiles are merged into rectangles. Each rectangle is filled with the
+   background again, and every shape that reaches it is drawn again, clipped to it.
+4. Only the marked tiles are hashed.
+
+A pixel outside the marked tiles is covered by the same shapes in the same order as
+before, so it keeps its colour. The cost of a pass follows the size of the change, not the
+size of the window.
+
+A pass that marks no tile is skipped: no raster, no hashing. egui asks for several
+follow-up passes after most input, and nearly all of them end here.
+
+The whole canvas is redrawn when the shapes are not the only thing that differs: after a
+resize, and when the scale, the panel colour, the tessellation options, the underlay's
+generation or the font atlas change. A change to any other texture redraws the shapes that
+use it.
+
+Two things in egui 0.37 need care, and `tests/partial_redraw.rs` checks both on every
+shape it sees:
+
+- A text shape's bounds do not include the selection highlight. The bounds of its rows do,
+  so those are used.
+- A very sharp corner of a closed outline (`Path`, `Band` and the two Bézier shapes) is
+  drawn arbitrarily far outside the shape's bounds, and egui's own culling trusts those
+  bounds. Such a shape is tessellated to find where it draws, and it keeps its own clip
+  rectangle when a region is redrawn.
+
+A partial redraw can differ from a full one by rounding. The rasteriser interpolates
+colours and texture coordinates in steps from where it starts on a triangle, and the edge
+of a redrawn rectangle moves that start. The difference is at most 2 of 255 in a channel,
+on a few pixels along long anti-aliased edges. In the tests it made partial redraws send
+0 to 3% more tiles than full redraws.
+
+`ETUI_PARTIAL=0` turns partial redraw off: every pass that changes something redraws the
+whole canvas.
 
 ### Tiles and damage
 
 The canvas is cut into tiles of about 128 px, aligned to character cells. After a raster,
-each tile is hashed with xxh3 and compared with its last hash. Tiles that changed are marked
-dirty, and the set keeps growing until the next encode.
+each redrawn tile is hashed with xxh3 and compared with its last hash. Tiles that changed
+are marked dirty, and the set keeps growing until the next encode. A tile can be redrawn
+and come out the same, because tiles are marked by the bounds of what changed; the hash
+keeps it from being sent.
 
 Each tile is its own kitty image with a fixed id. To update a tile, the renderer moves the
 cursor to the tile's cell and sends the image again with the same image and placement ids;
@@ -231,7 +277,8 @@ second.
 An app that draws its own pixels (a canvas, a video frame) can implement `Underlay`. The
 renderer copies those pixels into the framebuffer and rasterises egui on top. The underlay
 reports a generation number, so an unchanged underlay under unchanged shapes still skips the
-pass.
+pass, and a change in the UI over an unchanged underlay copies only the tiles it redraws.
+A new generation redraws the whole canvas.
 
 ### Two workarounds
 
@@ -258,6 +305,7 @@ which can be built with `RunOptions::from_env()` or by hand.
 | `ETUI_KBD=legacy` | Do not turn on the kitty keyboard protocol. |
 | `ETUI_MAX_FPS=60` | Cap on passes per second. |
 | `ETUI_ACK=0`, `ETUI_ACK_MAX=2` | Turn pacing off, or change how many frames may be unanswered. |
+| `ETUI_PARTIAL=0` | Redraw the whole canvas on every pass that changes something. |
 
 ## Measurements
 
@@ -286,6 +334,27 @@ In kitty at 1280×798, bytes written to the terminal per interaction:
 
 A pass cost 1–4 ms in total at this size.
 
+### Partial redraw
+
+Measured on 2026-12-03 on the same machine with `render_png --bench` (partial redraw) and
+`render_png --bench --full` (the whole canvas on every pass), release build. The pass is the
+pointer moving onto a button, which changes one or two tiles. Times are medians of 20.
+
+| Canvas | Tiles | Redrawn | Raster | Tile hashing | Whole canvas: raster | Whole canvas: hashing |
+|---|---|---|---|---|---|---|
+| 1280×798 | 60 | 1 | 0.06 ms | 0.004 ms | 0.48 ms | 0.22 ms |
+| 1917×1071 | 128 | 2 | 0.13 ms | 0.008 ms | 0.65 ms | 0.47 ms |
+| 3834×2142 | 496 | 2 | 0.06 ms | 0.008 ms | 4.6 ms | 3.4 ms |
+
+Comparing the shapes took about 0.001 ms and tessellating about 0.01 ms in every row. The
+same tiles are sent either way.
+
+A pass that changes the whole canvas still costs the whole canvas, and at 4K most of that
+is not the raster. Writing all 496 tiles to shared memory took 16–21 ms: 3.5–4 ms to copy
+them out of the framebuffer and 13–17 ms in `write(2)`, where the kernel allocates the
+pages of each new object. In a trial, writing them from four threads took about 6 ms and
+from eight about 4 ms. The renderer writes them on one thread.
+
 ## Limitations
 
 - **Linux and kitty only.** Development and testing used kitty 0.47.4 on Linux. Other
@@ -300,8 +369,15 @@ A pass cost 1–4 ms in total at this size.
 - **Fonts.** egui's default fonts have no CJK glyphs, so CJK text shows as boxes unless the
   app installs a font. Emoji need egui's `monochrome_emoji_fonts` feature, because there is
   no platform font provider.
-- **The whole canvas is rasterised and hashed** on every pass that changes something. That
-  is 1–2 ms at 1280×798 and roughly 9 ms at 4K.
+- **A change that covers the canvas costs the whole canvas.** Scrolling a list that fills
+  the window, dragging a large window and resizing redraw, hash and send every tile. At 4K
+  that is about 8 ms to rasterise and hash and 16–21 ms to write the tiles to shared
+  memory, on one thread.
+- **A shape more than 8192 px long is not drawn,** and neither is anything egui batches
+  with it, even when only a small part of it is on screen: the rasteriser leaves out a
+  mesh that large. A rectangle 9000 px tall that was mostly off screen was enough. Which
+  neighbours go missing with it may differ between a partial and a full redraw, because
+  the two batch shapes differently.
 - **`direct` is heavy.** It writes about 50 times the bytes of `shm`. Scrolling and window
   drags reach 25–40 KB per frame, which is fine locally and slow over a thin SSH link.
 - **Size caps.** Cells are capped at 128 px and the canvas at 8192 px per side. A larger
@@ -330,13 +406,22 @@ The unit tests cover the parser (with byte sequences recorded from kitty), the t
 geometry, the restore sequence, tiles, encoders, the shared memory round trip, pacing and
 the rasteriser.
 
+`tests/partial_redraw.rs` drives egui's own demo, and a second UI made of the awkward cases,
+through a few hundred passes of scripted input. It paints every pass twice, with partial
+redraws and with full ones, and compares the two framebuffers. It also tessellates every
+shape on its own and checks that the triangles lie inside the area the shape is assumed to
+reach. It takes about half a minute in a debug build.
+
 `render_png` renders the `demo` example without a terminal, through the same rasteriser and
 tile grid:
 
 ```
 cargo run --release -p etui-kitty --example render_png -- --out frame.png
 cargo run --release -p etui-kitty --example render_png -- --bench
+cargo run --release -p etui-kitty --example render_png -- --bench --full
 ```
+
+`--full` redraws the whole canvas on every pass, as `ETUI_PARTIAL=0` does.
 
 The scripts in `scripts/` drive a real kitty under Xvfb. They need Xvfb, kitty, ImageMagick 7
 and xdotool (taken from `nix shell nixpkgs#xdotool` when it is not on `PATH`). They only use

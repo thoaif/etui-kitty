@@ -94,8 +94,9 @@ cargo run --release -p etui-kitty --example hello
 
 Each time egui has something new to show, etui-kitty:
 
-1. rasterises the UI on the CPU at the terminal's pixel size;
-2. splits the picture into tiles aligned to character cells, and hashes each one;
+1. compares the new shapes with the ones it drew last, and rasterises again only the
+   tiles around what changed, on the CPU at the terminal's pixel size;
+2. hashes those tiles, which are aligned to character cells;
 3. sends only the tiles that changed, each as a kitty image that replaces the old one in
    place.
 

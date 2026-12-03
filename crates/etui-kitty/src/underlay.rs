@@ -1,5 +1,7 @@
 //! Pixels drawn under egui: a native app's scene (e.g. a canvas) under its interface.
 
+use crate::damage::PxRect;
+
 /// One pass's underlay. `KittyRenderer` copies it into the framebuffer and rasterises egui
 /// over it.
 pub struct UnderlayPixels<'a> {
@@ -26,7 +28,18 @@ pub trait Underlay {
 
 /// Copies `u` into the `fw`×`fh` framebuffer `fb`, filling the rest with `u.outside`.
 pub fn blit(fb: &mut [[u8; 4]], fw: usize, fh: usize, u: &UnderlayPixels) {
-    let (x0, y0, uw) = (u.x as usize, u.y as usize, u.w as usize);
+    let all = PxRect {
+        x0: 0,
+        y0: 0,
+        x1: fw,
+        y1: fh,
+    };
+    blit_rect(fb, fw, u, all);
+}
+
+/// Like `blit`, for the pixels in `r` only (`r` must lie inside the framebuffer).
+pub fn blit_rect(fb: &mut [[u8; 4]], fw: usize, u: &UnderlayPixels, r: PxRect) {
+    let (ux0, uy0, uw) = (u.x as usize, u.y as usize, u.w as usize);
     assert_eq!(u.rgba.len(), uw * u.h as usize * 4, "underlay size");
     debug_assert!(
         u.rgba
@@ -37,21 +50,22 @@ pub fn blit(fb: &mut [[u8; 4]], fw: usize, fh: usize, u: &UnderlayPixels) {
             .all(|p| p[3] == 255),
         "underlay must be opaque"
     );
-    if x0 == 0 && y0 == 0 && uw == fw && u.h as usize == fh {
-        fb.as_flattened_mut().copy_from_slice(u.rgba);
-        return;
-    }
-    let x1 = (x0 + uw).min(fw);
-    let y1 = (y0 + u.h as usize).min(fh);
-    for (y, row) in fb.chunks_exact_mut(fw).enumerate().take(fh) {
-        if y < y0 || y >= y1 || x0 >= x1 {
+    // The part of each row of `r` that the underlay covers.
+    let x0 = ux0.clamp(r.x0, r.x1);
+    let x1 = (ux0 + uw).clamp(x0, r.x1);
+    let uy1 = uy0 + u.h as usize;
+    for y in r.y0..r.y1 {
+        let row = &mut fb[y * fw + r.x0..y * fw + r.x1];
+        if y < uy0 || y >= uy1 || x0 >= x1 {
             row.fill(u.outside);
             continue;
         }
-        row[..x0].fill(u.outside);
-        let src = &u.rgba[(y - y0) * uw * 4..][..(x1 - x0) * 4];
-        row[x0..x1].as_flattened_mut().copy_from_slice(src);
-        row[x1..].fill(u.outside);
+        row[..x0 - r.x0].fill(u.outside);
+        let src = &u.rgba[((y - uy0) * uw + (x0 - ux0)) * 4..][..(x1 - x0) * 4];
+        row[x0 - r.x0..x1 - r.x0]
+            .as_flattened_mut()
+            .copy_from_slice(src);
+        row[x1 - r.x0..].fill(u.outside);
     }
 }
 
@@ -102,5 +116,42 @@ mod tests {
         };
         blit(&mut fb, fw, fh, &u);
         assert!(fb.iter().all(|p| *p == [7, 7, 7, 255]));
+    }
+
+    #[test]
+    fn blit_rect_matches_blit_inside_and_leaves_the_rest() {
+        let (fw, fh) = (7, 6);
+        let rgba: Vec<u8> = (0..4 * 3).flat_map(|i| [i as u8 + 1, 0, 0, 255]).collect();
+        let u = UnderlayPixels {
+            x: 2,
+            y: 2,
+            w: 4,
+            h: 3,
+            rgba: &rgba,
+            outside: [9, 9, 9, 255],
+            generation: 1,
+        };
+        let mut want = vec![[0u8; 4]; fw * fh];
+        blit(&mut want, fw, fh, &u);
+        let marker = [200, 200, 200, 255];
+        for x0 in 0..fw {
+            for x1 in x0 + 1..=fw {
+                let r = PxRect {
+                    x0,
+                    y0: 1,
+                    x1,
+                    y1: 5,
+                };
+                let mut fb = vec![marker; fw * fh];
+                blit_rect(&mut fb, fw, &u, r);
+                for y in 0..fh {
+                    for x in 0..fw {
+                        let inside = (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y);
+                        let want = if inside { want[y * fw + x] } else { marker };
+                        assert_eq!(fb[y * fw + x], want, "({x},{y}) of {r:?}");
+                    }
+                }
+            }
+        }
     }
 }

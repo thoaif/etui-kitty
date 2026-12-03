@@ -19,6 +19,7 @@
 //! [`run_app`] takes an [`App`] instead, for apps that need a setup hook, the terminal
 //! geometry, or their own frame rate.
 
+pub mod canvas;
 pub mod damage;
 pub mod encode;
 pub mod pacing;
@@ -36,9 +37,9 @@ use etui_core::{EncodeStats, RenderStats, Renderer};
 
 pub use etui_core::{App, Geometry, RunOptions, ScaleFn};
 
-use damage::{DirtySet, TileGrid};
+use canvas::Canvas;
 use pacing::AckPacer;
-use raster::{Raster, ms};
+use raster::ms;
 use transport::{Shm, Transport, zlib1};
 use underlay::Underlay;
 
@@ -63,18 +64,8 @@ pub fn run_app(
     etui_core::run_app(opts, r, app)
 }
 
-/// What the framebuffer was last rasterised from: an identical pass needs no raster.
-#[derive(PartialEq)]
-struct RasterKey {
-    shapes: Vec<egui::epaint::ClippedShape>,
-    ppp: f32,
-    underlay: Option<u64>,
-}
-
 pub struct KittyRenderer {
-    raster: Raster,
-    grid: TileGrid,
-    dirty: DirtySet,
+    canvas: Canvas,
     transport: Transport,
     shm: Shm,
     scratch: Vec<u8>,
@@ -89,7 +80,6 @@ pub struct KittyRenderer {
     /// Between `configure` and the next `render` the framebuffer is blank: send nothing.
     awaiting_render: bool,
     underlay: Option<Box<dyn Underlay>>,
-    last: Option<RasterKey>,
     pacer: AckPacer,
     /// The last encode sent pixels: follow it with an ack query.
     ack_pending: bool,
@@ -106,9 +96,9 @@ impl Default for KittyRenderer {
 impl KittyRenderer {
     pub fn new() -> Self {
         Self {
-            raster: Raster::new(),
-            grid: TileGrid::default(),
-            dirty: DirtySet::default(),
+            // `ETUI_PARTIAL=0`: redraw the whole canvas on every pass that changes anything.
+            canvas: Canvas::new()
+                .with_partial(std::env::var("ETUI_PARTIAL").map_or(true, |v| v != "0")),
             transport: Transport::Direct,
             shm: Shm::new(),
             scratch: Vec::new(),
@@ -122,7 +112,6 @@ impl KittyRenderer {
             nudge_at: None,
             awaiting_render: false,
             underlay: None,
-            last: None,
             pacer: AckPacer::from_env(),
             ack_pending: false,
             log_acks: std::env::var("ETUI_LOG_ACKS").is_ok_and(|v| !v.is_empty() && v != "0"),
@@ -137,11 +126,6 @@ impl KittyRenderer {
 
     pub fn transport(&self) -> Transport {
         self.transport
-    }
-
-    fn invalidate(&mut self) {
-        self.grid.invalidate();
-        self.dirty.mark_all();
     }
 }
 
@@ -214,22 +198,18 @@ impl Renderer for KittyRenderer {
     }
 
     fn configure(&mut self, geom: &Geometry) {
-        self.raster
-            .resize(geom.canvas_w as usize, geom.canvas_h as usize);
-        self.grid = TileGrid::new(geom, TILE_TARGET_PX);
-        // Zero hashes make the next render mark every tile; until then nothing is sent
+        // The next render draws and marks every tile; until then nothing is sent
         // (encoding now would put the blank framebuffer on screen).
-        self.dirty = DirtySet::new(self.grid.tiles.len());
-        self.grid.invalidate();
+        self.canvas.resize(geom, TILE_TARGET_PX);
         self.awaiting_render = true;
         self.prefix = encode::DELETE_ALL.to_vec();
         eprintln!(
             "[kitty] configure canvas={}x{} tiles={} ({}x{} cells each)",
             geom.canvas_w,
             geom.canvas_h,
-            self.grid.tiles.len(),
-            self.grid.tile_cols,
-            self.grid.tile_rows
+            self.canvas.grid.tiles.len(),
+            self.canvas.grid.tile_cols,
+            self.canvas.grid.tile_rows
         );
     }
 
@@ -240,50 +220,27 @@ impl Renderer for KittyRenderer {
         _geom: &Geometry,
     ) -> RenderStats {
         let t0 = Instant::now();
-        let (w, h) = (self.raster.w as u32, self.raster.h as u32);
+        let (w, h) = (self.canvas.raster.w as u32, self.canvas.raster.h as u32);
         let base = self
             .underlay
             .as_mut()
             .and_then(|u| u.pixels(w, h, out.pixels_per_point));
-        let t1 = Instant::now();
-        // Same shapes over the same underlay at the same scale, no texture change: the
-        // framebuffer would come out identical, so skip the raster and the hashing.
-        let key = RasterKey {
-            shapes: std::mem::take(&mut out.shapes),
-            ppp: out.pixels_per_point,
-            underlay: base.as_ref().map(|b| b.generation),
-        };
-        let skip = !self.awaiting_render
-            && out.textures_delta.is_empty()
-            && self.last.as_ref() == Some(&key);
-        let mut stats = RenderStats {
-            underlay_ms: ms(t1 - t0),
-            skipped: skip,
-            ..Default::default()
-        };
-        if skip {
-            stats.cmp_ms = ms(t1.elapsed());
-            return stats;
+        let underlay_ms = ms(t0.elapsed());
+        let stats = self.canvas.paint(ctx, out, base.as_ref());
+        if !stats.skipped {
+            self.awaiting_render = false;
         }
-        out.shapes = key.shapes.clone();
-        self.last = Some(key);
-        stats.cmp_ms = ms(t1.elapsed());
-        let t = self.raster.render_over(ctx, out, base.as_ref());
-        let (hash_ms, changed) = self.grid.update(self.raster.bytes(), &mut self.dirty);
-        self.awaiting_render = false;
-        stats.tess_ms = t.tess_ms;
-        stats.copy_ms = t.copy_ms;
-        stats.raster_ms = t.raster_ms;
-        stats.hash_ms = hash_ms;
-        stats.changed = changed;
-        stats
+        RenderStats {
+            underlay_ms,
+            ..stats
+        }
     }
 
     fn has_damage(&self) -> bool {
         if self.awaiting_render {
             return false;
         }
-        !self.dirty.is_empty()
+        !self.canvas.dirty.is_empty()
             || !self.prefix.is_empty()
             || self.nudge_at.is_some_and(|t| Instant::now() >= t)
     }
@@ -317,14 +274,15 @@ impl Renderer for KittyRenderer {
             self.nudge_at = Some(t + NUDGE_DELAY);
         }
         buf.append(&mut self.prefix);
-        let dirty = self.dirty.take();
+        let dirty = self.canvas.dirty.take();
         self.ack_pending = !dirty.is_empty();
         let mut payload = 0;
         let mut failed = false;
         for &i in &dirty {
-            self.grid
-                .copy_tile(i, self.raster.bytes(), &mut self.scratch);
-            let tile = &self.grid.tiles[i];
+            self.canvas
+                .grid
+                .copy_tile(i, self.canvas.raster.bytes(), &mut self.scratch);
+            let tile = &self.canvas.grid.tiles[i];
             encode::cup(buf, tile.cell_row, tile.cell_col);
             if self.transport == Transport::Shm {
                 match self.shm.put(&self.scratch) {
@@ -351,7 +309,7 @@ impl Renderer for KittyRenderer {
         }
         if failed {
             // Tiles already sent over shm before the failure may never be read.
-            self.invalidate();
+            self.canvas.invalidate();
         }
         EncodeStats {
             tiles: dirty.len(),
@@ -383,7 +341,7 @@ impl Renderer for KittyRenderer {
                 .is_none_or(|t| t.elapsed().as_secs_f64() >= 1.0)
             {
                 self.last_error = Some(Instant::now());
-                self.invalidate();
+                self.canvas.invalidate();
             }
         }
     }
@@ -441,7 +399,7 @@ mod tests {
         assert!(r.has_damage());
         let mut buf = Vec::new();
         let enc = r.encode(&mut buf);
-        assert_eq!(enc.tiles, r.grid.tiles.len());
+        assert_eq!(enc.tiles, r.canvas.grid.tiles.len());
         assert!(buf.starts_with(encode::DELETE_ALL));
         // A resize: again nothing until the next render.
         let g2 = Geometry::from_cells(50, 12, 8, 16, 1.0);
@@ -534,7 +492,7 @@ mod tests {
         settle(&ctx, &mut r, &g);
         // White underlay under the label: the corner pixel is white, not panel grey.
         let corner = (g.canvas_w * g.canvas_h - 1) as usize;
-        assert_eq!(r.raster.fb[corner], [255; 4]);
+        assert_eq!(r.canvas.raster.fb[corner], [255; 4]);
         let mut out = frame(&ctx, &g);
         assert!(r.render(&ctx, &mut out, &g).skipped);
         // Same shapes, new underlay generation: rasterised again.
@@ -542,7 +500,7 @@ mod tests {
         let mut out = frame(&ctx, &g);
         let s = r.render(&ctx, &mut out, &g);
         assert!(!s.skipped && s.changed > 0);
-        assert_eq!(r.raster.fb[corner], [0, 0, 0, 255]);
+        assert_eq!(r.canvas.raster.fb[corner], [0, 0, 0, 255]);
     }
 
     #[test]
@@ -555,7 +513,7 @@ mod tests {
         r.configure(&g);
         let mut out = frame(&ctx, &g);
         let s = r.render(&ctx, &mut out, &g);
-        assert!(!s.skipped && s.changed == r.grid.tiles.len());
+        assert!(!s.skipped && s.changed == r.canvas.grid.tiles.len());
         assert!(r.has_damage());
     }
 

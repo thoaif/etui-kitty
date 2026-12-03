@@ -95,6 +95,8 @@ pub struct RenderStats {
     pub tess_ms: f64,
     pub raster_ms: f64,
     pub hash_ms: f64,
+    /// Tiles that were drawn again in this pass.
+    pub redrawn: usize,
     /// Tiles whose content changed in this pass.
     pub changed: usize,
     /// Getting the pixels under the UI (e.g. repainting an app's canvas).
@@ -629,10 +631,11 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
             };
             if opts.stats {
                 pending = Some(format!(
-                    "pass={pass_count} ui={ui_ms:.2} tess={:.2} raster={:.2} hash={:.2} changed={} next={} under={:.2} copy={:.2} cmp={:.2} skip={}",
+                    "pass={pass_count} ui={ui_ms:.2} tess={:.2} raster={:.2} hash={:.2} redrawn={} changed={} next={} under={:.2} copy={:.2} cmp={:.2} skip={}",
                     rs.tess_ms,
                     rs.raster_ms,
                     rs.hash_ms,
+                    rs.redrawn,
                     rs.changed,
                     if delay == Duration::MAX {
                         "idle".to_string()

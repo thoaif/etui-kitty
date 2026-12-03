@@ -1,8 +1,10 @@
-//! Headless render of the demo through the same `Raster`/`TileGrid` as the terminal path:
+//! Headless render of the demo through the same `Canvas` as the terminal path:
 //! PNG, accesskit widget rectangles, scripted clicks, and a raster benchmark.
 //!
 //! `render_png [--size WxH] [--ppp P] [--frames N] [--click LABEL|role=ROLE]… [--out F.png]
-//!             [--rects F.tsv] [--bench]`
+//!             [--rects F.tsv] [--bench] [--full]`
+//!
+//! `--full` redraws the whole canvas on every pass, as `ETUI_PARTIAL=0` does.
 
 #[path = "demo/demo_app.rs"]
 mod demo_app;
@@ -12,8 +14,8 @@ use std::time::Instant;
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, vec2};
 use etui_core::Geometry;
-use etui_kitty::damage::{DirtySet, TileGrid};
-use etui_kitty::raster::{Raster, ms};
+use etui_kitty::canvas::Canvas;
+use etui_kitty::raster::ms;
 use etui_kitty::transport::zlib1;
 
 /// Simulated seconds per frame: long enough that egui animations finish in a frame or two.
@@ -28,6 +30,7 @@ struct Args {
     out: Option<String>,
     rects: Option<String>,
     bench: bool,
+    full: bool,
 }
 
 fn parse_args() -> Args {
@@ -40,6 +43,7 @@ fn parse_args() -> Args {
         out: None,
         rects: None,
         bench: false,
+        full: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -57,6 +61,7 @@ fn parse_args() -> Args {
             "--out" => a.out = Some(val()),
             "--rects" => a.rects = Some(val()),
             "--bench" => a.bench = true,
+            "--full" => a.full = true,
             other => panic!("unknown argument {other}"),
         }
     }
@@ -85,9 +90,7 @@ struct WidgetRect {
 struct Headless {
     ctx: egui::Context,
     app: demo_app::DemoApp,
-    raster: Raster,
-    grid: TileGrid,
-    dirty: DirtySet,
+    canvas: Canvas,
     g: Geometry,
     frame: u64,
     rects: Vec<WidgetRect>,
@@ -96,28 +99,29 @@ struct Headless {
 #[derive(Default, Clone, Copy)]
 struct FrameStats {
     ui: f64,
+    /// Comparing the shapes with the last pass's.
+    cmp: f64,
     tess: f64,
+    /// Filling the background and rasterising.
     raster: f64,
     hash: f64,
+    /// Tiles drawn again.
+    redrawn: usize,
     idle: bool,
 }
 
 impl Headless {
-    fn new(g: Geometry, accesskit: bool) -> Self {
+    fn new(g: Geometry, accesskit: bool, partial: bool) -> Self {
         let ctx = egui::Context::default();
         if accesskit {
             ctx.enable_accesskit();
         }
-        let mut raster = Raster::new();
-        raster.resize(g.canvas_w as usize, g.canvas_h as usize);
-        let grid = TileGrid::new(&g, etui_kitty::TILE_TARGET_PX);
-        let dirty = DirtySet::new(grid.tiles.len());
+        let mut canvas = Canvas::new().with_partial(partial);
+        canvas.resize(&g, etui_kitty::TILE_TARGET_PX);
         Self {
             ctx,
             app: demo_app::DemoApp::default(),
-            raster,
-            grid,
-            dirty,
+            canvas,
             g,
             frame: 0,
             rects: Vec::new(),
@@ -152,13 +156,14 @@ impl Headless {
             .viewport_output
             .get(&ViewportId::ROOT)
             .is_none_or(|v| v.repaint_delay == std::time::Duration::MAX);
-        let (tess, raster) = self.raster.render(&self.ctx, &mut out);
-        let (hash, _changed) = self.grid.update(self.raster.bytes(), &mut self.dirty);
+        let s = self.canvas.paint(&self.ctx, &mut out, None);
         FrameStats {
             ui,
-            tess,
-            raster,
-            hash,
+            cmp: s.cmp_ms,
+            tess: s.tess_ms,
+            raster: s.copy_ms + s.raster_ms,
+            hash: s.hash_ms,
+            redrawn: s.redrawn,
             idle,
         }
     }
@@ -207,11 +212,13 @@ impl Headless {
 
     /// zlib-1 and raw bytes for the currently dirty tiles (clears the set).
     fn drain_dirty_bytes(&mut self) -> (usize, usize, usize) {
-        let dirty = self.dirty.take();
+        let dirty = self.canvas.dirty.take();
         let mut scratch = Vec::new();
         let (mut z, mut raw) = (0, 0);
         for &i in &dirty {
-            self.grid.copy_tile(i, self.raster.bytes(), &mut scratch);
+            self.canvas
+                .grid
+                .copy_tile(i, self.canvas.raster.bytes(), &mut scratch);
             raw += scratch.len();
             z += zlib1(&scratch).len();
         }
@@ -240,11 +247,11 @@ fn widget_rects(upd: &egui::accesskit::TreeUpdate, ppp: f32) -> Vec<WidgetRect> 
 fn main() {
     let a = parse_args();
     if a.bench {
-        bench();
+        bench(!a.full);
         return;
     }
     let g = geometry(a.w, a.h, a.ppp);
-    let mut hl = Headless::new(g, true);
+    let mut hl = Headless::new(g, true, !a.full);
     let s = hl.step(Vec::new());
     eprintln!(
         "frame 0: run_ui {:.2}ms tess {:.2}ms raster {:.2}ms hash {:.2}ms",
@@ -279,7 +286,7 @@ fn main() {
         eprintln!("wrote {} rects to {path}", rects.len());
     }
     if let Some(path) = &a.out {
-        write_png(path, hl.raster.bytes(), g.canvas_w, g.canvas_h);
+        write_png(path, hl.canvas.raster.bytes(), g.canvas_w, g.canvas_h);
         eprintln!("wrote {path} ({}x{})", g.canvas_w, g.canvas_h);
     }
 }
@@ -289,11 +296,13 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-fn bench() {
+/// One row per canvas size: the cost of a pass in which the pointer moves onto a button
+/// or off it, which changes one or two tiles.
+fn bench(partial: bool) {
     println!(
-        "| canvas | ppp | tiles | first frame: run_ui + raster | run_ui | tessellate | raster | xxh3 hash | hover: frames | hover: dirty tiles | hover: raw bytes | hover: zlib-1 bytes |"
+        "| canvas | ppp | tiles | first frame: run_ui + raster | run_ui | compare | tessellate | raster | xxh3 hash | hover: tiles redrawn | hover: frames | hover: dirty tiles | hover: raw bytes | hover: zlib-1 bytes |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for (w, h, ppp) in [
         (1280, 798, 19.0 / 17.0),
         (1920, 1080, 1.0),
@@ -302,49 +311,48 @@ fn bench() {
         let g = geometry(w, h, ppp);
         // Widget rectangles from an accesskit-enabled run; timings from a plain one.
         let reset = {
-            let mut probe = Headless::new(g, true);
+            let mut probe = Headless::new(g, true, partial);
             probe.step(Vec::new());
             probe.step(Vec::new());
             probe.center_of("Reset")
         };
-        let mut hl = Headless::new(g, false);
+        let mut hl = Headless::new(g, false, partial);
         let first = hl.step(Vec::new());
         hl.settle(20);
-        hl.dirty.take();
+        hl.canvas.dirty.take();
         // Empty panel area below the widgets (no hover effects there).
         let away = Pos2::new(reset.x, 0.9 * g.canvas_h as f32 / ppp);
-        let (mut ui, mut tess, mut raster, mut hash) = (vec![], vec![], vec![], vec![]);
-        let (mut frames, mut tiles, mut raw, mut z) = (vec![], vec![], vec![], vec![]);
+        let mut cols: [Vec<f64>; 10] = Default::default();
         for i in 0..20 {
             let pos = if i % 2 == 0 { reset } else { away };
             let s = hl.step(vec![Event::PointerMoved(pos)]);
             let n = 1 + hl.settle(20);
-            ui.push(s.ui);
-            tess.push(s.tess);
-            raster.push(s.raster);
-            hash.push(s.hash);
             let (t, r, zz) = hl.drain_dirty_bytes();
-            frames.push(n as f64);
-            tiles.push(t as f64);
-            raw.push(r as f64);
-            z.push(zz as f64);
+            let row = [
+                s.ui,
+                s.cmp,
+                s.tess,
+                s.raster,
+                s.hash,
+                s.redrawn as f64,
+                n as f64,
+                t as f64,
+                r as f64,
+                zz as f64,
+            ];
+            for (col, v) in cols.iter_mut().zip(row) {
+                col.push(v);
+            }
         }
+        let [ui, cmp, tess, raster, hash, redrawn, frames, tiles, raw, z] = cols.map(median);
         println!(
-            "| {}×{} | {:.4} | {} | {:.2} + {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.0} | {:.0} | {:.0} | {:.0} |",
+            "| {}×{} | {:.4} | {} | {:.2} + {:.2} ms | {ui:.2} ms | {cmp:.3} ms | {tess:.3} ms | {raster:.3} ms | {hash:.3} ms | {redrawn:.0} | {frames:.0} | {tiles:.0} | {raw:.0} | {z:.0} |",
             g.canvas_w,
             g.canvas_h,
             ppp,
-            hl.grid.tiles.len(),
+            hl.canvas.grid.tiles.len(),
             first.ui,
             first.raster,
-            median(ui),
-            median(tess),
-            median(raster),
-            median(hash),
-            median(frames),
-            median(tiles),
-            median(raw),
-            median(z),
         );
     }
 }
