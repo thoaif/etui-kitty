@@ -1,5 +1,5 @@
-//! Pure kitty graphics protocol encoders. The byte formats are described in
-//! `docs/architecture.md`.
+//! Encoders for the kitty graphics protocol. They only append bytes to a buffer.
+//! `docs/architecture.md` describes the byte formats.
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
@@ -7,18 +7,18 @@ use std::io::Write as _;
 
 pub use etui_core::driver::{SYNC_BEGIN, SYNC_END};
 
-/// Delete every image and placement, quietly.
+/// Deletes every image and placement, and asks kitty not to reply (`q=2`).
 pub const DELETE_ALL: &[u8] = b"\x1b_Ga=d,d=A,q=2\x1b\\";
 
 /// Base64 bytes per chunk for direct transmission (a multiple of 4).
 pub const CHUNK: usize = 4096;
 
-/// Cursor to a 0-based cell.
+/// Moves the cursor to a 0-based cell.
 pub fn cup(out: &mut Vec<u8>, row: u32, col: u32) {
     write!(out, "\x1b[{};{}H", row + 1, col + 1).unwrap();
 }
 
-/// Transmit + place a tile from a POSIX shm object of exactly `w·h·4` bytes.
+/// Transmits and places a tile from a POSIX shm object of exactly `w·h·4` bytes.
 pub fn tile_shm(out: &mut Vec<u8>, id: u32, w: usize, h: usize, name: &str) {
     write!(
         out,
@@ -28,7 +28,8 @@ pub fn tile_shm(out: &mut Vec<u8>, id: u32, w: usize, h: usize, name: &str) {
     .unwrap();
 }
 
-/// Transmit + place a tile inline; `data` is raw RGBA or zlib (`compressed`).
+/// Transmits and places a tile inline. `data` is raw RGBA, or zlib when `compressed` is
+/// set.
 pub fn tile_direct(out: &mut Vec<u8>, id: u32, w: usize, h: usize, data: &[u8], compressed: bool) {
     let b64 = BASE64_STANDARD.encode(data);
     let b64 = b64.as_bytes();

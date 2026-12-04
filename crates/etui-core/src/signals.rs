@@ -1,9 +1,11 @@
-//! SIGWINCH → resize; SIGTERM/SIGINT/SIGHUP → quit. A second terminating signal waits for
-//! the (once-and-wait) restore and exits with 128+n.
+//! Signal handling. SIGWINCH becomes a resize, and SIGTERM, SIGINT and SIGHUP become a
+//! quit. A second terminating signal runs the restore, or waits for one that is already
+//! running, and exits with 128+n.
 //!
-//! Installed before the terminal is touched and closed after it is restored. Outside a
-//! session the terminating signals get their default action again (signal-hook cannot
-//! uninstall its OS-level handler, so a conditional "emulate default" action is armed).
+//! The driver installs the handlers before it touches the terminal and closes them after
+//! the terminal is restored. Outside a session the terminating signals get their default
+//! action again. signal-hook cannot uninstall its OS-level handler, so this module
+//! registers an action that emulates the default while no session is active.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -21,7 +23,7 @@ const TERMINATING: [i32; 3] = [SIGTERM, SIGINT, SIGHUP];
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 static FORCED_EXIT: AtomicI32 = AtomicI32::new(0);
-/// True while no session is active: then terminating signals run their default action.
+/// True while no session is active. Terminating signals then run their default action.
 static OUTSIDE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 /// A terminating signal arrived during the current session.
@@ -29,7 +31,7 @@ pub fn quit_requested() -> bool {
     QUIT.load(Ordering::SeqCst)
 }
 
-/// Set when a second terminating signal forces exit code 128+n.
+/// The exit code 128+n, if a second terminating signal has forced an exit.
 pub fn forced_exit_code() -> Option<i32> {
     match FORCED_EXIT.load(Ordering::SeqCst) {
         0 => None,

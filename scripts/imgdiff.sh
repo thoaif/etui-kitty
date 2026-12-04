@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Prints how many pixels differ between two images: a true per-pixel count of the pixels
-# whose largest R/G/B difference is more than THRESH percent of full scale (default 2,
-# i.e. more than 5/255; 0 counts every pixel that differs at all). ImageMagick's AE
-# metric is not used: it reports a sum of normalised error, not a pixel count.
+# Prints how many pixels differ between two images. It counts the pixels whose largest
+# R/G/B difference is more than THRESH percent of full scale. The default is 2, which
+# means more than 5/255, and 0 counts every pixel that differs at all. It does not use
+# ImageMagick's AE metric, which reports a sum of normalised error, not a pixel count.
 # Exits 2 with a message on stderr (nothing on stdout) when a file is missing, the images
 # differ in size, or the crop is not inside the images.
 #   scripts/imgdiff.sh A.png B.png [WxH+X+Y] [THRESH]

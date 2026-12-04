@@ -1,4 +1,5 @@
-//! Pixel transports: POSIX shm objects (`t=s`) or inline base64 (+ zlib, `o=z`).
+//! The two pixel transports: POSIX shm objects (`t=s`), and inline base64 (`t=d`) that is
+//! compressed with zlib (`o=z`) when that makes it smaller.
 
 use std::collections::VecDeque;
 use std::io::{self, Write as _};
@@ -18,7 +19,7 @@ pub enum Transport {
 }
 
 impl Transport {
-    /// `ETUI_TRANSPORT=shm|direct`.
+    /// Reads `ETUI_TRANSPORT=shm|direct`.
     pub fn from_env() -> Option<Self> {
         match std::env::var("ETUI_TRANSPORT").ok()?.as_str() {
             "shm" => Some(Self::Shm),
@@ -34,13 +35,13 @@ const RECENT_CAP: usize = 4096;
 /// process, so that two of them never pick the same name.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Writes each tile to a fresh `/etui-<pid>-<seq>` object. kitty unlinks objects it
-/// reads; `recent` remembers names so leftovers can be unlinked on exit. A clone shares
-/// the list.
+/// Writes each tile to a new `/etui-<pid>-<seq>` object. kitty unlinks the objects it
+/// reads. `recent` keeps the names, so that the exit cleanup can unlink the objects left
+/// over. A clone shares the list.
 #[derive(Clone)]
 pub struct Shm {
     pid: u32,
-    /// `None` once the exit cleanup has closed it: then no object is created any more.
+    /// `None` once the exit cleanup has closed it. No object is created after that.
     recent: Arc<Mutex<Option<VecDeque<String>>>>,
 }
 
@@ -64,8 +65,8 @@ impl Shm {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let name = format!("/etui-{}-{seq}", self.pid);
         let closed = || io::Error::other("closed for exit");
-        // Recorded before the object exists, so that the exit cleanup also finds an object
-        // that is still being written.
+        // Record the name before the object exists, so that the exit cleanup also finds an
+        // object that is still being written.
         {
             let mut recent = lock(&self.recent);
             let recent = recent.as_mut().ok_or_else(closed)?;
@@ -84,7 +85,7 @@ impl Shm {
             let _ = rustix::shm::unlink(name.as_str());
             return Err(closed());
         }
-        // write(2), not mmap: a full /dev/shm gives ENOSPC instead of SIGBUS.
+        // Use write(2), not mmap, so that a full /dev/shm gives ENOSPC instead of SIGBUS.
         if let Err(e) = etui_core::tty::write_all_fd(&fd, px) {
             let _ = rustix::shm::unlink(name.as_str());
             return Err(e);
@@ -114,8 +115,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Unlinks `names`; ENOENT (already consumed by the terminal) is expected.
-/// Returns how many objects were actually removed.
+/// Unlinks `names` and returns how many objects it removed. ENOENT is expected for an
+/// object the terminal has already read.
 pub fn unlink_names(names: &VecDeque<String>) -> usize {
     names
         .iter()
@@ -208,7 +209,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A test that failed leaves no object behind, for the next test or in /dev/shm.
+    /// Unlinks what a failed test left, so that no object stays in /dev/shm for the next
+    /// test.
     impl Drop for ShmLock {
         fn drop(&mut self) {
             for name in objects_left() {
@@ -301,7 +303,8 @@ pub(crate) mod tests {
         (TileGrid::new(&g, 128), fb)
     }
 
-    /// `out` with each shm object's name replaced by what the object holds. Unlinks them.
+    /// Returns `out` with each shm object's name replaced by what the object holds, and
+    /// unlinks the objects.
     fn read_names(out: &[u8]) -> Vec<u8> {
         let mut read = Vec::new();
         for cmd in std::str::from_utf8(out).unwrap().split_inclusive("\x1b\\") {

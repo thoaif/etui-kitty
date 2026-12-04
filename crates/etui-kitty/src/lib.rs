@@ -1,4 +1,6 @@
-//! egui in kitty: CPU raster → cell-aligned tile damage → kitty graphics protocol.
+//! Runs egui apps in the kitty terminal. It rasterises each pass on the CPU, compares
+//! cell-aligned tiles with their last hashes, and sends the tiles that changed with the
+//! kitty graphics protocol.
 //!
 //! [`run`] takes the same `FnMut(&mut egui::Ui)` closure an egui app is made of and runs it
 //! in the terminal until the app closes its viewport (Ctrl+Q by default):
@@ -46,11 +48,12 @@ use transport::{Shm, Transport};
 use underlay::Underlay;
 
 pub const TILE_TARGET_PX: u32 = 128;
-/// kitty 0.47.4 (seen under Xvfb) sometimes does not show the first full frame after
-/// startup until more pty input or an X event arrives; a tiny follow-up write fixes it.
+/// kitty 0.47.4, as seen under Xvfb, sometimes does not show the first full frame after
+/// startup until more pty input or an X event arrives. A small write after this delay
+/// makes it show.
 const NUDGE_DELAY: Duration = Duration::from_millis(150);
 
-/// Runs `ui` in the controlling terminal (kitty graphics protocol required).
+/// Runs `ui` in the controlling terminal, which must support the kitty graphics protocol.
 pub fn run(ui: impl FnMut(&mut egui::Ui)) -> std::io::Result<()> {
     etui_core::run_ui(RunOptions::from_env(), KittyRenderer::new(), ui)
 }
@@ -70,21 +73,24 @@ pub struct KittyRenderer {
     canvas: Canvas,
     transport: Transport,
     shm: Shm,
-    /// Sent before the next frame's tiles (e.g. delete-all after a resize).
+    /// Bytes sent before the next frame's tiles, such as the delete-all command after a
+    /// resize.
     prefix: Vec<u8>,
     probe_name: String,
-    /// Graphics probe query ids (direct, shm), unique per process so replies addressed to
-    /// an earlier instance can't be mistaken for ours.
+    /// The ids of the two graphics probe queries, for direct and for shm. They are unique
+    /// per process, so that replies addressed to an earlier instance cannot be mistaken
+    /// for ours.
     probe_ids: [u32; 2],
     last_error: Option<Instant>,
     nudge_at: Option<Instant>,
-    /// Between `configure` and the next `render` the framebuffer is blank: send nothing.
+    /// True between `configure` and the next `render`. The framebuffer is blank then, so
+    /// nothing is sent.
     awaiting_render: bool,
     underlay: Option<Box<dyn Underlay>>,
     pacer: AckPacer,
-    /// The last encode sent pixels: follow it with an ack query.
+    /// True when the last encode sent pixels, so that an ack query follows it.
     ack_pending: bool,
-    /// `ETUI_LOG_ACKS=1`: log every ack and its round trip.
+    /// Set by `ETUI_LOG_ACKS=1`. Logs every ack and its round-trip time.
     log_acks: bool,
 }
 
@@ -97,7 +103,7 @@ impl Default for KittyRenderer {
 impl KittyRenderer {
     pub fn new() -> Self {
         Self {
-            // `ETUI_PARTIAL=0`: redraw the whole canvas on every pass that changes anything.
+            // `ETUI_PARTIAL=0` redraws the whole canvas on every pass that changes anything.
             canvas: Canvas::new()
                 .with_partial(std::env::var("ETUI_PARTIAL").map_or(true, |v| v != "0"))
                 .with_threads(par::threads()),
@@ -119,7 +125,7 @@ impl KittyRenderer {
         }
     }
 
-    /// Draw egui over `u`'s pixels instead of the panel colour.
+    /// Draws egui over `u`'s pixels instead of the panel colour.
     pub fn with_underlay(mut self, u: Box<dyn Underlay>) -> Self {
         self.underlay = Some(u);
         self
@@ -179,16 +185,17 @@ impl Renderer for KittyRenderer {
             self.pacer.enabled(),
             self.pacer.max_in_flight()
         );
-        // Runs after the restore fence, i.e. once kitty has read everything it will read.
+        // This runs after the restore fence, once kitty has read everything it will read.
         let shm = self.shm.clone();
         etui_core::tty::on_emergency(move |caught| {
             // From here on no object is created, even by a frame still being encoded on
             // another thread while a signal or a panic ends the process.
             let names = shm.close();
             if caught == etui_core::tty::Caught::Stalled {
-                // The terminal may still read the last frames when it resumes: unlinking
-                // their objects now would make it answer EBADF onto the user's shell.
-                // Pacing bounds them to about two frames; kitty unlinks what it reads.
+                // The terminal may still read the last frames when it resumes, and
+                // unlinking their objects now would make it answer EBADF onto the user's
+                // shell. Pacing limits them to about two frames, and kitty unlinks what
+                // it reads.
                 eprintln!("[kitty] terminal stalled: left unread shm objects for it to read");
                 return;
             }
@@ -199,8 +206,8 @@ impl Renderer for KittyRenderer {
     }
 
     fn configure(&mut self, geom: &Geometry) {
-        // The next render draws and marks every tile; until then nothing is sent
-        // (encoding now would put the blank framebuffer on screen).
+        // The next render draws and marks every tile. Until then nothing is sent, because
+        // encoding now would put the blank framebuffer on screen.
         self.canvas.resize(geom, TILE_TARGET_PX);
         self.awaiting_render = true;
         self.prefix = encode::DELETE_ALL.to_vec();
@@ -331,10 +338,11 @@ impl Renderer for KittyRenderer {
     }
 
     fn shutdown(&mut self) {
-        // Normally already gone (kitty unlinks it, probe_result too); not if we quit early.
+        // kitty and `probe_result` have normally unlinked this already, but not if we quit
+        // early.
         let _ = rustix::shm::unlink(self.probe_name.as_str());
-        // Unread shm objects are unlinked by the emergency cleanup registered in
-        // `probe_result`, after the terminal answered the restore fence.
+        // The emergency cleanup registered in `probe_result` unlinks the unread shm
+        // objects, after the terminal has answered the restore fence.
         eprintln!(
             "[kitty] shutdown ({} shm objects written)",
             self.shm.written()
@@ -381,7 +389,7 @@ mod tests {
         let enc = r.encode(&mut buf);
         assert_eq!(enc.tiles, r.canvas.grid.tiles.len());
         assert!(buf.starts_with(encode::DELETE_ALL));
-        // A resize: again nothing until the next render.
+        // After a resize, again nothing is sent until the next render.
         let g2 = Geometry::from_cells(50, 12, 8, 16, 1.0);
         r.configure(&g2);
         assert!(!r.has_damage());

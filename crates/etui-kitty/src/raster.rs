@@ -1,5 +1,5 @@
-//! CPU rasteriser: a thin wrapper over `hdrshot-egui-backend` (lib name
-//! `egui_software_backend`) so it can be swapped later.
+//! The CPU rasteriser. It wraps `hdrshot-egui-backend` (library name
+//! `egui_software_backend`), so that another backend can replace it later.
 
 use std::time::Instant;
 
@@ -21,7 +21,7 @@ pub struct RasterTimes {
 
 pub struct Raster {
     sw: EguiSoftwareRender,
-    /// Opaque premultiplied RGBA in gamma space; goes straight to kitty `f=32`.
+    /// Opaque premultiplied RGBA in gamma space, which is what kitty's `f=32` takes.
     pub fb: Vec<[u8; 4]>,
     pub w: usize,
     pub h: usize,
@@ -103,7 +103,8 @@ impl Raster {
     ) -> RasterTimes {
         let mut times = RasterTimes::default();
         if self.w == 0 || self.h == 0 {
-            // hdrshot does not drain the delta; TexturesDelta's Drop debug-asserts otherwise.
+            // hdrshot does not drain the delta, and TexturesDelta's Drop debug-asserts on
+            // one that is not empty.
             textures_delta.clear();
             return times;
         }
@@ -123,8 +124,8 @@ impl Raster {
             let t1 = Instant::now();
             // The tessellator leaves out what cannot reach a shape's clip rectangle, so
             // narrowing that to the region skips everything outside it. The margin keeps
-            // shapes whose anti-aliased edge starts just outside; it is in the pixels the
-            // shape is tessellated in, which a transform may enlarge.
+            // shapes whose anti-aliased edge starts just outside. It is measured in the
+            // pixels the shape is tessellated in, which a transform may enlarge.
             let region = Rect::from_min_max(
                 pos2(r.x0 as f32, r.y0 as f32),
                 pos2(r.x1 as f32, r.y1 as f32),
@@ -157,7 +158,8 @@ impl Raster {
         }
         let t2 = Instant::now();
         let mut buf = BufferMutRef::new(&mut self.fb, self.w, self.h);
-        // Applies textures_delta.set (incl. partial patches) before and .free after.
+        // This applies `textures_delta.set`, including partial patches, before it draws,
+        // and `textures_delta.free` after.
         self.sw.render(&mut buf, &prims, textures_delta, ppp);
         textures_delta.clear();
         times.raster_ms = ms(t2.elapsed());
@@ -165,8 +167,9 @@ impl Raster {
     }
 
     fn clip_large(&self, mesh: &Mesh, draw: PxRect, ppp: f32, out: &mut Vec<ClippedPrimitive>) {
-        // Anchor the clip rectangles to the canvas so damage regions share their boundaries.
-        // The rasteriser quantises new vertices independently, which can shift hard edges by a pixel.
+        // Anchor the clip rectangles to the canvas, so that damage regions share their
+        // boundaries. The rasteriser quantises new vertices independently, which can shift
+        // hard edges by a pixel.
         let start = |x| x / CLIP_SPAN_PX * CLIP_SPAN_PX;
         for y in (start(draw.y0)..draw.y1).step_by(CLIP_SPAN_PX) {
             for x in (start(draw.x0)..draw.x1).step_by(CLIP_SPAN_PX) {
@@ -194,12 +197,14 @@ impl Raster {
 
 /// The backend uses eight subpixel bits up to this mesh size, then drops to two.
 const MAX_MESH_PX: usize = 4096;
-/// Leave a pixel beyond each drawn edge and room for rounding through egui points.
+/// Four pixels less, which leaves a pixel beyond each drawn edge and room for rounding
+/// through egui points.
 const CLIP_SPAN_PX: usize = MAX_MESH_PX - 4;
 
-/// How far past its bounds a shape may colour pixels, in the pixels it is tessellated in:
-/// anti-aliasing fades out over half the feathering size beyond an edge, and snapping to
-/// the pixel grid moves an edge by up to half a pixel. Twice that, to be safe.
+/// How far past its bounds a shape may colour pixels, in the pixels it is tessellated in.
+/// Anti-aliasing fades out over half the feathering size beyond an edge, and snapping to
+/// the pixel grid moves an edge by up to half a pixel. The margin is twice their sum, to
+/// be safe.
 pub(crate) fn edge_margin_px(options: &TessellationOptions) -> f32 {
     let feathering = if options.feathering {
         options.feathering_size_in_pixels
@@ -209,9 +214,9 @@ pub(crate) fn edge_margin_px(options: &TessellationOptions) -> f32 {
     1.0 + feathering.max(0.0)
 }
 
-/// Shapes that egui draws as an outline with mitred corners. A very sharp corner of a
-/// closed outline sticks out arbitrarily far past the shape's `visual_bounding_rect`,
-/// and that is what the tessellator culls with.
+/// True for the shapes that egui draws as an outline with mitred corners. A sharp corner
+/// of a closed outline reaches past the shape's `visual_bounding_rect`, further the
+/// sharper it is, and the tessellator culls with that rectangle.
 pub(crate) fn has_loose_bounds(shape: &Shape) -> bool {
     matches!(
         shape,
@@ -228,7 +233,7 @@ fn add_narrowed(list: &mut Vec<ClippedShape>, shape: &Shape, of: &ClippedShape, 
             .for_each(|s| add_narrowed(list, s, of, narrowed)),
         _ => list.push(ClippedShape {
             // A shape with loose bounds keeps the clip rectangle that a full redraw
-            // culls it with; the rasteriser still clips it to the region.
+            // culls it with, and the rasteriser still clips it to the region.
             clip_rect: if has_loose_bounds(shape) {
                 of.clip_rect
             } else {
@@ -242,7 +247,7 @@ fn add_narrowed(list: &mut Vec<ClippedShape>, shape: &Shape, of: &ClippedShape, 
 
 /// The pixels of `r` that the rasteriser would draw for a given clip in points.
 fn clip_to(clip: Rect, r: PxRect, ppp: f32) -> Option<PxRect> {
-    // The rasteriser's own rounding: whole pixels, outwards.
+    // Round as the rasteriser does, outwards to whole pixels.
     let px = |v: f32| (v * ppp).clamp(0.0, 1e9);
     let x0 = (px(clip.min.x) as usize).max(r.x0);
     let y0 = (px(clip.min.y) as usize).max(r.y0);
