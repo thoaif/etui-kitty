@@ -28,8 +28,6 @@ SCREEN=${KX_SCREEN:-1280x800}
 WIN=${KX_WIN:-1280x800}
 SHOT=${KX_SHOT:-1280x798+0+0}
 
-# Runs xdotool from PATH, or from nixpkgs when it is not installed. The path is cached in
-# $OUT.
 xdo() {
   if [[ ! -s $OUT/xdo ]]; then
     command -v xdotool >"$OUT/xdo" ||
@@ -126,7 +124,6 @@ case $cmd in
     sleep 0.2
     ;;
   xdo)
-    # Raw xdotool arguments; the word WIN becomes the kitty window id.
     w=$(wid)
     args=()
     for a in "$@"; do [[ $a == WIN ]] && args+=("$w") || args+=("$a"); done

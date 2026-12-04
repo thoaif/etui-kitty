@@ -21,7 +21,6 @@ rustix.workspace = true
 
 [dev-dependencies]
 png.workspace = true
-# For the egui_demo example: egui's demo, its SVG loader, and emoji glyphs.
 egui_demo_lib.workspace = true
 egui_extras.workspace = true
 egui = { workspace = true, features = ["monochrome_emoji_fonts"] }

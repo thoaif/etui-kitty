@@ -2,19 +2,12 @@
 //! kitty answers it only once it has processed everything before it. At most
 //! `max_in_flight` frames go unanswered. Further passes wait while input keeps
 //! accumulating, so the next frame shows the newest state.
-//!
-//! Until the terminal has answered once, the pacer gives up on a frame after 1 s, and
-//! three such timeouts in a row turn pacing off, for a terminal that never answers. Once
-//! the terminal has answered, the pacer waits up to 5 s per frame for a terminal that has
-//! stalled (it is stopped, or the link is slow). Pacing stays on, so no frames queue up
-//! while the terminal is away.
 
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
-/// Ack ids cycle through this many values. The number is limited because `Caps::absorb`
-/// stores every reply id.
+/// Ack ids cycle through this many values.
 pub const RING: u32 = 16;
 /// Timeouts in a row, before any answer, after which pacing turns itself off.
 const MAX_TIMEOUTS: u32 = 3;
@@ -49,8 +42,6 @@ impl AckPacer {
         }
     }
 
-    /// `ETUI_ACK=0` turns pacing off. `ETUI_ACK_MAX` (default 2) is how many frames may be
-    /// unanswered.
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let enabled = var("ETUI_ACK").is_none_or(|v| v != "0");

@@ -365,7 +365,6 @@ fn winsize_from_report(rows: u16, cols: u16, ypx: u16, xpx: u16) -> Winsize {
     }
 }
 
-/// The geometry for a window size under `opts`' scale policy.
 fn geometry(ws: Winsize, caps: &Caps, opts: &RunOptions) -> Geometry {
     let mut g = Geometry::new(ws, caps, opts.scale);
     if opts.scale.is_none()
@@ -404,7 +403,6 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
         opts.log.display()
     );
 
-    // 1. Probe (synchronous, before the reader thread exists).
     let mut parser = Parser::new();
     let mut tty = session.reader()?;
     let (mut caps, leftovers) = probe(
@@ -444,7 +442,6 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
     let mut platform = Platform::new(caps.osc22, opts.log_events);
     session.set_teardown(teardown_bytes(&renderer, &platform));
 
-    // 2. Geometry and modes.
     let mut geom = geometry(session.winsize()?, &caps, &opts);
     let modes = ModeSet {
         kitty_kbd: caps.kitty_kbd.is_some() && !opts.legacy_kbd,
@@ -455,14 +452,12 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
     parser.set_kitty_kbd(modes.kitty_kbd);
     eprintln!("[geometry] {geom:?} modes={modes:?}");
 
-    // 3. Threads.
     let mut reader = Reader::spawn(tty, parser, tx.clone())?;
     if !leftovers.is_empty() {
         let _ = tx.send(Wake::Input(leftovers));
     }
     let writer = Writer::spawn(session.writer()?, tx.clone());
 
-    // 4. egui.
     let ctx = egui::Context::default();
     {
         let tx = tx.clone();
@@ -495,8 +490,8 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
     let mut pending: Option<String> = None; // pass stats awaiting the encode half
 
     while !quit {
-        // 5. Wait for something to do. While the renderer is not ready (the terminal is
-        // behind) no pass is scheduled, and the terminal's reply or `wake_at` wakes us.
+        // While the renderer is not ready (the terminal is behind) no pass is scheduled, and the
+        // terminal's reply or `wake_at` wakes us.
         let ready = renderer.ready_for_pass();
         let pass_at = next_pass.filter(|_| ready).map(|t| match last_pass {
             Some(l) => t.max(l + min_gap),
@@ -586,7 +581,6 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
             }
         }
 
-        // 6. Run a pass if due.
         let now = Instant::now();
         let due = next_pass.is_some_and(|t| t <= now)
             && last_pass.is_none_or(|l| now >= l + min_gap)
@@ -663,7 +657,6 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
             }
         }
 
-        // 7. Encode and submit when the writer is idle.
         if writer.is_idle() && (renderer.has_damage() || !ctrl.is_empty()) {
             let enc = submit_frame(&writer, &mut renderer, &mut ctrl);
             if opts.stats {
@@ -685,9 +678,9 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
         }
     }
 
-    // 8. Shutdown. Pixels are about to be deleted, so only pending control bytes, such as
-    // an OSC 52 copy, still go out. Every wait has a time limit, because the terminal may
-    // have stopped reading (a stopped kitty, a stalled SSH link).
+    // Pixels are about to be deleted, so only pending control bytes, such as an OSC 52 copy,
+    // still go out. Every wait has a time limit, because the terminal may have stopped reading
+    // (a stopped kitty, a stalled SSH link).
     if writer.wait_idle(Duration::from_millis(500)) && !ctrl.is_empty() {
         writer.submit(std::mem::take(&mut ctrl));
     }

@@ -203,7 +203,6 @@ mod tests {
 
     #[test]
     fn stale_kitty_da1_without_gfx_is_skipped() {
-        // For example, leftovers of etui-probe (no graphics queries) in front of our batch.
         let mut st = ProbeState::new(&[7, 8]);
         assert!(!feed(&mut st, b"\x1bP>|kitty(0.47.4)\x1b\\\x1b[?62;52;c"));
         assert!(feed(
@@ -218,7 +217,6 @@ mod tests {
         let mut st = ProbeState::new(&[7, 8]);
         assert!(feed(&mut st, b"\x1b[?2026;2$y\x1b[?64;4c"));
         assert!(st.caps.gfx.is_empty());
-        // Without own ids (etui-probe), any DA1 is the fence.
         let mut st = ProbeState::new(&[]);
         assert!(feed(&mut st, KITTY_BATCH_31_32));
     }

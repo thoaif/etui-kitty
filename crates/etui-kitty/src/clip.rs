@@ -1,5 +1,3 @@
-//! Clips egui mesh triangles to a rectangle.
-
 use egui::epaint::Vertex;
 use egui::{Color32, Mesh, Pos2, Rect};
 

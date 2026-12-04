@@ -2,7 +2,6 @@
 
 use super::KeyCode;
 
-/// Maps a kitty CSI-u key number to a `KeyCode`.
 pub fn from_kitty_code(code: u32) -> KeyCode {
     match code {
         13 => KeyCode::Enter,

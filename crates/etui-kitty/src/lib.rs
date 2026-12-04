@@ -48,9 +48,6 @@ use transport::{Shm, Transport};
 use underlay::Underlay;
 
 pub const TILE_TARGET_PX: u32 = 128;
-/// kitty 0.47.4, as seen under Xvfb, sometimes does not show the first full frame after
-/// startup until more pty input or an X event arrives. A small write after this delay
-/// makes it show.
 const NUDGE_DELAY: Duration = Duration::from_millis(150);
 
 /// Runs `ui` in the controlling terminal, which must support the kitty graphics protocol.
@@ -90,7 +87,6 @@ pub struct KittyRenderer {
     pacer: AckPacer,
     /// True when the last encode sent pixels, so that an ack query follows it.
     ack_pending: bool,
-    /// Set by `ETUI_LOG_ACKS=1`. Logs every ack and its round-trip time.
     log_acks: bool,
 }
 
@@ -103,7 +99,6 @@ impl Default for KittyRenderer {
 impl KittyRenderer {
     pub fn new() -> Self {
         Self {
-            // `ETUI_PARTIAL=0` redraws the whole canvas on every pass that changes anything.
             canvas: Canvas::new()
                 .with_partial(std::env::var("ETUI_PARTIAL").map_or(true, |v| v != "0"))
                 .with_threads(par::threads()),
@@ -206,8 +201,6 @@ impl Renderer for KittyRenderer {
     }
 
     fn configure(&mut self, geom: &Geometry) {
-        // The next render draws and marks every tile. Until then nothing is sent, because
-        // encoding now would put the blank framebuffer on screen.
         self.canvas.resize(geom, TILE_TARGET_PX);
         self.awaiting_render = true;
         self.prefix = encode::DELETE_ALL.to_vec();

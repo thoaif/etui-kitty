@@ -14,8 +14,6 @@ const BUTTONS: [PointerButton; 3] = [
 
 #[derive(Debug)]
 pub struct Translator {
-    /// The origin of pixel mouse coordinates: 0 in kitty, which was checked, and assumed
-    /// to be 1 elsewhere.
     px_base: u32,
     /// True when mode 1016 (SGR pixel mouse) is active. Otherwise coordinates are 1-based
     /// cells.
@@ -183,7 +181,6 @@ impl Translator {
                 m.y.saturating_sub(self.px_base) as f32 / ppp,
             )
         } else {
-            // Convert 1-based cells to the centre of the cell.
             let x = m.x.saturating_sub(1) as f32 * self.cell_w as f32 + self.cell_w as f32 / 2.0;
             let y = m.y.saturating_sub(1) as f32 * self.cell_h as f32 + self.cell_h as f32 / 2.0;
             Pos2::new(x / ppp, y / ppp)
