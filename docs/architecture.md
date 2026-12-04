@@ -183,6 +183,19 @@ framebuffer with the panel colour (or the underlay, below) and draws egui's tess
 shapes over it. The result is opaque premultiplied RGBA, which is what kitty's `f=32`
 expects.
 
+After tessellation, meshes with a non-finite span or spanning more than 4096 px are
+clipped to canvas-aligned rectangles. Each rectangle is at most 4092 px per side,
+leaving room for a one-pixel margin and rounding while keeping the rasteriser at full
+subpixel precision. Clipping interpolates vertex colours and texture coordinates.
+When both redraws clip a mesh, they use the same rectangle boundaries and apply their
+own pixel clips.
+
+A clipped mesh is not drawn exactly like the unclipped one. In the clipping test, text and
+anti-aliased geometry differed by at most 2 of 255 per channel, but one pixel of a long
+thin anti-aliased line has been seen off by 4 of 255. Where clipping adds vertices to a
+hard diagonal edge, the rasteriser quantises them independently, which can move the edge
+by a whole pixel in places.
+
 [`hdrshot-egui-backend`]: https://crates.io/crates/hdrshot-egui-backend
 
 ### Partial redraw
@@ -223,9 +236,12 @@ shape it sees:
 
 A partial redraw can differ from a full one by rounding. The rasteriser interpolates
 colours and texture coordinates in steps from where it starts on a triangle, and the edge
-of a redrawn rectangle moves that start. The difference is at most 2 of 255 in a channel,
-on a few pixels along long anti-aliased edges. In the tests it made partial redraws send
-0 to 3% more tiles than full redraws.
+of a redrawn rectangle moves that start. In the tests, the difference was at most 2 of
+255 per channel along long anti-aliased edges, and partial redraws sent 0 to 3% more tiles
+than full redraws. egui can batch fewer shapes in a partial redraw, so a mesh may be
+clipped in only one of the redraws, with the differences described under
+[Rasterising](#rasterising): 4 of 255 seen on one pixel of a long thin line, and a whole
+pixel in places along a hard diagonal edge.
 
 `ETUI_PARTIAL=0` turns partial redraw off: every pass that changes something redraws the
 whole canvas.
@@ -373,11 +389,11 @@ from eight about 4 ms. The renderer writes them on one thread.
   the window, dragging a large window and resizing redraw, hash and send every tile. At 4K
   that is about 8 ms to rasterise and hash and 16–21 ms to write the tiles to shared
   memory, on one thread.
-- **A shape more than 8192 px long is not drawn,** and neither is anything egui batches
-  with it, even when only a small part of it is on screen: the rasteriser leaves out a
-  mesh that large. A rectangle 9000 px tall that was mostly off screen was enough. Which
-  neighbours go missing with it may differ between a partial and a full redraw, because
-  the two batch shapes differently.
+- **Clipping a wide mesh changes a few pixels.** A mesh more than 4096 px across is drawn
+  in clipped pieces, and a partial and a full redraw can clip different meshes because
+  egui batches shapes differently. In the tests, text and anti-aliased geometry differed
+  by at most 2 of 255 per channel. One pixel of a long thin line has been seen off by 4 of
+  255, and a hard diagonal edge (no feathering) can move by a whole pixel in places.
 - **`direct` is heavy.** It writes about 50 times the bytes of `shm`. Scrolling and window
   drags reach 25–40 KB per frame, which is fine locally and slow over a thin SSH link.
 - **Size caps.** Cells are capped at 128 px and the canvas at 8192 px per side. A larger

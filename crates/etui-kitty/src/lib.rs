@@ -20,6 +20,7 @@
 //! geometry, or their own frame rate.
 
 pub mod canvas;
+mod clip;
 pub mod damage;
 pub mod encode;
 pub mod pacing;

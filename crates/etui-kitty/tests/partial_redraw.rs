@@ -307,10 +307,33 @@ fn egui_demo_matches_a_full_redraw() {
     }
 }
 
+#[test]
+fn wide_canvas_matches_a_full_redraw() {
+    let g = Geometry::from_cells(260, 60, 20, 20, 2.0);
+    let mut pass = 0;
+    let t = drive(
+        g,
+        6,
+        5,
+        |_| None,
+        |ui| {
+            pass += 1;
+            let p = ui.painter();
+            // On a whole-canvas pass, egui batches these into one mesh over 4096 px wide.
+            p.circle_filled(pos2(200.3, 120.2), 24.7, Color32::WHITE);
+            p.circle_filled(pos2(2420.3, 120.2), 24.7, Color32::WHITE);
+            p.circle_filled(pos2(200.3, 115.0 + pass as f32), 8.0, Color32::RED);
+        },
+    );
+    check("wide canvas", &g, &t);
+    assert!(t.partial > 0);
+}
+
 /// What the demo does not do: an underlay, a texture that changes under the same shapes,
 /// a layer scaled after tessellation, rotated and underlined text, an outline with a
-/// corner sharp enough to stick out of its bounds, and changes to the panel colour and
-/// the tessellation options while every shape stays the same.
+/// corner sharp enough to stick out of its bounds, shapes that extend thousands of
+/// pixels offscreen, and changes to the panel colour and the tessellation options
+/// while every shape stays the same.
 #[test]
 fn odd_shapes_match_a_full_redraw() {
     let g = Geometry::from_cells(110, 40, 9, 18, 1.25);
@@ -328,6 +351,25 @@ fn odd_shapes_match_a_full_redraw() {
             let ctx = ui.ctx().clone();
             let painter = ui.painter().clone();
             let slow = (pass / 4) as f32;
+
+            // Both the tall background and the line extend well beyond the canvas.
+            painter.rect_filled(
+                Rect::from_min_max(pos2(12.0, -4500.0), pos2(46.0, 4500.0)),
+                0.0,
+                Color32::DARK_BLUE,
+            );
+            // This shares the background's full-redraw batch, but can change by itself.
+            painter.rect_filled(
+                Rect::from_min_size(pos2(700.0, 515.0), vec2(20.0, 20.0)),
+                0.0,
+                Color32::from_rgb(240, (pass / 4 * 5) as u8, 100),
+            );
+            painter
+                .with_clip_rect(painter.clip_rect().shrink(1.0))
+                .line_segment(
+                    [pos2(-20_000.0, -4800.0), pos2(20_000.0, 5200.0)],
+                    Stroke::new(2.0, Color32::LIGHT_GRAY),
+                );
 
             let texture = texture.get_or_insert_with(|| {
                 let image = ColorImage::filled([8, 8], Color32::RED);
