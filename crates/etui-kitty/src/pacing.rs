@@ -1,24 +1,27 @@
-//! Backpressure from kitty: a graphics query after every frame, whose answer arrives only
-//! once kitty has processed everything before it. At most `max_in_flight` frames go
-//! unanswered; further passes wait (input keeps accumulating, so the next frame is the
-//! newest state).
+//! Backpressure from kitty. The renderer follows every frame with a graphics query, and
+//! kitty answers it only once it has processed everything before it. At most
+//! `max_in_flight` frames go unanswered. Further passes wait while input keeps
+//! accumulating, so the next frame shows the newest state.
 //!
-//! Timeouts: until the terminal has answered once, a frame is given up after 1 s, and
-//! three of those in a row turn pacing off (a terminal that never answers). Once it has
-//! answered, a stalled terminal (stopped, slow link) is waited for up to 5 s per frame
-//! and pacing stays on: nothing piles up while it is away.
+//! Until the terminal has answered once, the pacer gives up on a frame after 1 s, and
+//! three such timeouts in a row turn pacing off, for a terminal that never answers. Once
+//! the terminal has answered, the pacer waits up to 5 s per frame for a terminal that has
+//! stalled (it is stopped, or the link is slow). Pacing stays on, so no frames queue up
+//! while the terminal is away.
 
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
-/// Ack ids cycle through this many values (bounded: `Caps::absorb` stores every reply id).
+/// Ack ids cycle through this many values. The number is limited because `Caps::absorb`
+/// stores every reply id.
 pub const RING: u32 = 16;
 /// Timeouts in a row, before any answer, after which pacing turns itself off.
 const MAX_TIMEOUTS: u32 = 3;
 /// How long a frame may go unanswered before the terminal has ever answered.
 const FIRST_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a frame may go unanswered once it has (a lost reply must not freeze the UI).
+/// How long a frame may go unanswered once the terminal has answered. A lost reply must
+/// not freeze the UI for longer than this.
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -28,7 +31,7 @@ pub struct AckPacer {
     in_flight: VecDeque<(u32, Instant)>,
     max_in_flight: usize,
     timeouts: u32,
-    /// The terminal has answered at least one query.
+    /// True once the terminal has answered at least one query.
     answered: bool,
     enabled: bool,
 }
@@ -46,7 +49,8 @@ impl AckPacer {
         }
     }
 
-    /// `ETUI_ACK=0` turns pacing off; `ETUI_ACK_MAX` (default 2) frames may be unanswered.
+    /// `ETUI_ACK=0` turns pacing off. `ETUI_ACK_MAX` (default 2) is how many frames may be
+    /// unanswered.
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let enabled = var("ETUI_ACK").is_none_or(|v| v != "0");
@@ -68,7 +72,8 @@ impl AckPacer {
         self.in_flight.len()
     }
 
-    /// One of our ack ids (its reply must not be treated as a graphics error).
+    /// True for one of our ack ids. The reply to one must not be treated as a graphics
+    /// error.
     pub fn owns(&self, id: u32) -> bool {
         (self.base..self.base + RING).contains(&id)
     }
@@ -84,8 +89,8 @@ impl AckPacer {
         self.in_flight.push_back((id, now));
     }
 
-    /// kitty answered `id`: it has caught up with that frame and every earlier one.
-    /// Returns how long the answer took (None for an unknown or expired id).
+    /// kitty answered `id`, so it has caught up with that frame and every earlier one.
+    /// Returns how long the answer took, or `None` for an unknown or expired id.
     pub fn on_ack(&mut self, id: u32) -> Option<Duration> {
         let i = self.in_flight.iter().position(|&(k, _)| k == id)?;
         let sent = self.in_flight[i].1;
@@ -103,7 +108,8 @@ impl AckPacer {
         }
     }
 
-    /// Expires unanswered frames older than the timeout; true when another frame may go.
+    /// Expires unanswered frames older than the timeout. Returns true when another frame
+    /// may go.
     pub fn ready(&mut self, now: Instant) -> bool {
         if !self.enabled {
             return true;
@@ -129,7 +135,8 @@ impl AckPacer {
         self.in_flight.len() < self.max_in_flight
     }
 
-    /// When a blocked pacer must be looked at again (the oldest frame times out).
+    /// When a blocked pacer must be checked again, which is when the oldest frame times
+    /// out.
     pub fn deadline(&self) -> Option<Instant> {
         if !self.enabled || self.in_flight.len() < self.max_in_flight {
             return None;
@@ -175,7 +182,7 @@ mod tests {
 
     #[test]
     fn ack_timeout_disables_after_3() {
-        // A terminal that never answers: 1 s per frame, three strikes, then off.
+        // A terminal that never answers: three timeouts of 1 s each, then pacing turns off.
         let mut p = AckPacer::new(1, 2, true);
         let t0 = Instant::now();
         let s = Duration::from_millis(1001);
@@ -217,7 +224,7 @@ mod tests {
         let (last, _) = *p.in_flight.back().unwrap();
         p.on_ack(last);
         assert!(p.ready(t0 + Duration::from_millis(4999)));
-        // A reply lost for good costs 5 s, never pacing itself.
+        // A reply that never arrives costs 5 s, and pacing stays on.
         for k in 1..=4u32 {
             let t = t0 + Duration::from_secs(10 * u64::from(k));
             p.trailer(&mut Vec::new(), t);

@@ -1,28 +1,30 @@
-//! Pixels drawn under egui: a native app's scene (e.g. a canvas) under its interface.
+//! Pixels drawn under egui, such as a native app's scene under its interface.
 
 use crate::damage::PxRect;
 
 /// One pass's underlay. `KittyRenderer` copies it into the framebuffer and rasterises egui
 /// over it.
 pub struct UnderlayPixels<'a> {
-    /// Destination rect in canvas pixels (clipped to the canvas by the renderer).
+    /// The destination rect in canvas pixels. The renderer clips it to the canvas.
     pub x: u32,
     pub y: u32,
     pub w: u32,
     pub h: u32,
-    /// `w*h*4` bytes, tightly packed, OPAQUE premultiplied RGBA8, sRGB-encoded (egui's own
-    /// convention; tiny-skia's `Pixmap` bytes as they are).
+    /// `w*h*4` bytes with no padding between rows, as premultiplied RGBA8, sRGB-encoded.
+    /// Every pixel must be opaque. This is egui's own convention, and tiny-skia's `Pixmap`
+    /// bytes can be passed as they are.
     pub rgba: &'a [u8],
     /// Opaque colour for canvas pixels outside the rect.
     pub outside: [u8; 4],
-    /// Must change whenever `rgba`, the rect or `outside` change: an unchanged generation
-    /// (with unchanged egui shapes) lets the renderer skip the raster and the hashing.
+    /// Must change whenever `rgba`, the rect or `outside` change. With an unchanged
+    /// generation and unchanged egui shapes, the renderer skips the raster and the hashing.
     pub generation: u64,
 }
 
 pub trait Underlay {
-    /// Once per pass, after the UI ran and before egui is rasterised; `ppp` is the pass's
-    /// pixels per point. `None` means no underlay this pass (the panel colour fills).
+    /// Called once per pass, after the UI ran and before egui is rasterised. `ppp` is the
+    /// pass's pixels per point. `None` means no underlay this pass, and the panel colour
+    /// fills the canvas.
     fn pixels(&mut self, canvas_w: u32, canvas_h: u32, ppp: f32) -> Option<UnderlayPixels<'_>>;
 }
 

@@ -1,4 +1,4 @@
-//! `TermEvent` → `egui::Event`.
+//! Translates `TermEvent`s into `egui::Event`s.
 
 use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, TouchPhase};
 
@@ -14,9 +14,11 @@ const BUTTONS: [PointerButton; 3] = [
 
 #[derive(Debug)]
 pub struct Translator {
-    /// Mouse coordinate origin: 0 in kitty (verified), assumed 1 elsewhere.
+    /// The origin of pixel mouse coordinates: 0 in kitty, which was checked, and assumed
+    /// to be 1 elsewhere.
     px_base: u32,
-    /// Mode 1016 (SGR pixel) mouse is active; otherwise coordinates are 1-based cells.
+    /// True when mode 1016 (SGR pixel mouse) is active. Otherwise coordinates are 1-based
+    /// cells.
     mouse_px: bool,
     /// The kitty keyboard protocol is active, so releases arrive on their own.
     kitty_kbd: bool,
@@ -24,9 +26,11 @@ pub struct Translator {
     cell_h: u32,
     mods: Modifiers,
     pointer: Option<Pos2>,
-    /// Buttons we have forwarded a press for and no release yet (Primary, Secondary, Middle).
+    /// The buttons we have forwarded a press for but no release yet, in the order Primary,
+    /// Secondary, Middle.
     held: [bool; 3],
-    /// What Ctrl+V pastes (the app's last copy); `None` lets Ctrl+V through as a key.
+    /// What Ctrl+V pastes, which is the app's last copy. `None` lets Ctrl+V through as a
+    /// key.
     clipboard: Option<String>,
 }
 
@@ -45,7 +49,8 @@ impl Translator {
         }
     }
 
-    /// The text Ctrl+V pastes as `Event::Paste` (terminals don't paste on Ctrl+V).
+    /// Sets the text that Ctrl+V pastes as `Event::Paste`, because terminals do not paste
+    /// on Ctrl+V.
     pub fn set_clipboard(&mut self, text: Option<String>) {
         self.clipboard = text;
     }
@@ -107,7 +112,7 @@ impl Translator {
         let pressed = k.kind != KeyKind::Release;
         let mut key = keys::to_egui(k.key);
         // A legacy encoding sends a shifted character ('?', '!', 'P'), not the key and
-        // Shift; report the key with Shift (US layout) as the kitty protocol does, so
+        // Shift. Report the key with Shift (US layout) as the kitty protocol does, so that
         // shortcuts like Shift+/ and Shift+1 work. The text is sent as it is.
         if k.legacy
             && let KeyCode::Char(c) = k.key
@@ -156,7 +161,7 @@ impl Translator {
         {
             out.push(Event::Text(t.clone()));
         }
-        // Legacy encodings never report releases: synthesise one.
+        // Legacy encodings never report releases, so synthesise one.
         if pressed
             && (k.legacy || !self.kitty_kbd)
             && let Some(key) = key
@@ -178,7 +183,7 @@ impl Translator {
                 m.y.saturating_sub(self.px_base) as f32 / ppp,
             )
         } else {
-            // 1-based cells → cell centre.
+            // Convert 1-based cells to the centre of the cell.
             let x = m.x.saturating_sub(1) as f32 * self.cell_w as f32 + self.cell_w as f32 / 2.0;
             let y = m.y.saturating_sub(1) as f32 * self.cell_h as f32 + self.cell_h as f32 / 2.0;
             Pos2::new(x / ppp, y / ppp)
@@ -222,9 +227,9 @@ impl Translator {
         match m.kind {
             MouseKind::Motion => {
                 if m.button == MouseButton::None {
-                    // The terminal says no button is held: a release got lost (e.g. it
-                    // happened outside the window). Release what we still think is down,
-                    // where the pointer last was, before moving.
+                    // The terminal says no button is held, so a release got lost, for
+                    // example because it happened outside the window. Release what we
+                    // still think is down, where the pointer last was, before moving.
                     let at = self.pointer.unwrap_or(pos);
                     for (i, button) in BUTTONS.into_iter().enumerate() {
                         if std::mem::take(&mut self.held[i]) {
@@ -261,7 +266,7 @@ impl Translator {
         }
     }
 
-    /// Drop a `PointerMoved` that is directly followed by another `PointerMoved`.
+    /// Drops every `PointerMoved` whose next event is another `PointerMoved`.
     pub fn coalesce_motion(events: &mut Vec<Event>) {
         let mut i = 0;
         while i + 1 < events.len() {
@@ -346,7 +351,7 @@ mod tests {
             run(&mut t, b"\x1b[99;5u", true, 1.0),
             vec![Event::ModifiersChanged(ctrl), Event::Copy]
         );
-        // Ctrl+X → Cut; release emits nothing.
+        // Ctrl+X becomes Cut, and its release emits nothing.
         assert_eq!(run(&mut t, b"\x1b[120;5u", true, 1.0), vec![Event::Cut]);
         assert_eq!(run(&mut t, b"\x1b[99;5:3u", true, 1.0), vec![]);
     }

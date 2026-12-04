@@ -7,11 +7,11 @@
 #   scripts/kitty-xvfb.sh wheel X Y up|down N | key SPEC... | type TEXT | send TEXT
 #   scripts/kitty-xvfb.sh resize W H | center LABEL [RECTS] | stop
 #   scripts/kitty-xvfb.sh park | dclick X Y | keydown SPEC | keyup SPEC | gettext
-#   scripts/kitty-xvfb.sh drag X1 Y1 X2 Y2 STEPS DELAY_S MODS   # MODS e.g. shift, ctrl+shift
+#   scripts/kitty-xvfb.sh drag X1 Y1 X2 Y2 STEPS DELAY_S MODS   # MODS such as shift, ctrl+shift
 #   scripts/kitty-xvfb.sh sendfile FILE | xdo XDOTOOL-ARGS…  (WIN = the kitty window)
 #
-# Coordinates are canvas pixels (kitty sits at 0,0 with no padding; 0-based).
-# Only ever uses display $KX_DISPLAY (default :101); processes are stopped by saved PID.
+# Coordinates are 0-based canvas pixels. kitty sits at 0,0 with no padding.
+# The script uses only display $KX_DISPLAY (default :101) and stops processes by saved PID.
 # Logs, PID files, the kitty control socket and screenshots go to $KX_OUT (default target/kx).
 # Sizes: KX_SCREEN (Xvfb, default 1280x800), KX_WIN (kitty window, default 1280x800),
 # KX_SHOT (screenshot crop, default 1280x798+0+0). KX_FONT_SIZE (default 12).
@@ -28,7 +28,8 @@ SCREEN=${KX_SCREEN:-1280x800}
 WIN=${KX_WIN:-1280x800}
 SHOT=${KX_SHOT:-1280x798+0+0}
 
-# xdotool from PATH, or from nixpkgs when it is not installed; the path is cached in $OUT.
+# Runs xdotool from PATH, or from nixpkgs when it is not installed. The path is cached in
+# $OUT.
 xdo() {
   if [[ ! -s $OUT/xdo ]]; then
     command -v xdotool >"$OUT/xdo" ||
@@ -85,7 +86,7 @@ case $cmd in
     ;;
   drag)
     # drag X1 Y1 X2 Y2 [STEPS=5] [DELAY_S=0.05] [MODS] [BUTTON=1]: one chained xdotool
-    # call, so the interpolated moves are evenly spaced. MODS (e.g. shift, ctrl) are held
+    # call, so the interpolated moves are evenly spaced. MODS (such as shift, ctrl) are held
     # from before the press until after the release.
     x1=$1 y1=$2 x2=$3 y2=$4 n=${5:-5} d=${6:-0.05} mods=${7:-} b=${8:-1} w=$(wid)
     args=(mousemove --window "$w" "$x1" "$y1" sleep 0.1)
@@ -120,7 +121,7 @@ case $cmd in
     kitty_rc get-text
     ;;
   sendfile)
-    # The file's bytes as they are (e.g. a bracketed paste built with printf).
+    # Sends the file's bytes as they are, for example a bracketed paste built with printf.
     kitty_rc send-text --from-file "$1"
     sleep 0.2
     ;;

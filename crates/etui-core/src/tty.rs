@@ -1,5 +1,6 @@
-//! TTY session: raw mode, alt screen, mode push/pop, fd 1/2 → log, and a restore path
-//! that runs on drop, on panic and on signals.
+//! The tty session. It enters raw mode and the alternate screen, turns terminal modes on,
+//! redirects fds 1 and 2 to the log, and restores all of it on drop, on a panic and on
+//! signals.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -17,14 +18,14 @@ use rustix::termios::{
 
 use crate::input::{Parser, Reply, TermEvent};
 
-/// Held by the writer per write piece, and by restore, so restore bytes never land inside
-/// a half-written escape sequence piece.
+/// The writer holds this for each piece it writes, and the restore holds it too, so
+/// restore bytes never land inside a half-written piece.
 pub static TTY_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 static EMERGENCY: Gate<Emergency> = Gate::new();
 /// How long a second restore caller waits for the first one to finish.
 const RESTORE_WAIT: Duration = Duration::from_secs(3);
-/// Budget for writing the restore bytes when the terminal is not draining.
+/// How long the restore may spend writing its bytes when the terminal is not reading.
 const RESTORE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 type Cleanup = Box<dyn Fn(Caught) + Send>;
 static CLEANUPS: Mutex<Vec<Cleanup>> = Mutex::new(Vec::new());
@@ -34,9 +35,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Once-and-wait hand-off for the restore payload: the first `begin` takes it, concurrent
-/// callers block until that first caller calls `finish` (so nobody exits the process while
-/// the terminal is still half restored).
+/// Hands the restore payload to exactly one caller. The first `begin` takes it, and
+/// concurrent callers block until that first caller calls `finish`, so that nobody exits
+/// the process while the terminal is still half restored.
 pub struct Gate<T> {
     state: Mutex<GateState<T>>,
     done: Condvar,
@@ -73,15 +74,16 @@ impl<T> Gate<T> {
         }
     }
 
-    /// Non-blocking check (usable from a panic hook).
+    /// Checks without blocking, so that a panic hook can call it.
     pub fn is_armed(&self) -> bool {
         self.state
             .try_lock()
             .is_ok_and(|g| matches!(*g, GateState::Armed(_)))
     }
 
-    /// Armed → returns the payload (caller must `finish`). Running → waits up to `wait`
-    /// for the other caller to finish, then returns `None`. Idle → `None`.
+    /// When armed, returns the payload, and the caller must call `finish`. When another
+    /// caller is running, waits up to `wait` for it to finish, then returns `None`. When
+    /// idle, returns `None`.
     pub fn begin(&self, wait: Duration) -> Option<T> {
         let mut g = lock(&self.state);
         match std::mem::replace(&mut *g, GateState::Running) {
@@ -133,8 +135,8 @@ impl ModeSet {
 /// Everything needed to restore the terminal from any thread.
 struct Emergency {
     tty: OwnedFd,
-    /// A separate non-blocking open of /dev/tty, so restore can give up instead of hanging
-    /// when the terminal stops reading (e.g. a stopped or stalled terminal).
+    /// A separate non-blocking open of /dev/tty, so that restore can give up instead of
+    /// hanging when the terminal stops reading.
     tty_nb: Option<OwnedFd>,
     orig: Termios,
     saved_out: OwnedFd,
@@ -143,23 +145,25 @@ struct Emergency {
     extra: Vec<u8>,
 }
 
-/// Set by the writer while a frame is only partly written (pieces are written under
-/// `TTY_WRITE_LOCK` one at a time, so restore can land between two pieces).
+/// The writer sets this while a frame is only partly written. It writes the pieces under
+/// `TTY_WRITE_LOCK` one at a time, so restore can land between two pieces.
 pub static MID_FRAME: AtomicBool = AtomicBool::new(false);
-/// Set once restore has begun: the writer must not write another piece after this.
+/// Set once restore has begun. The writer must not write another piece after this.
 static RESTORE_STARTED: AtomicBool = AtomicBool::new(false);
-/// The reader thread is running (it will see the restore fence reply).
+/// True while the reader thread is running, which means it will see the reply to the
+/// restore fence.
 pub static READER_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// DA1 queries sent this session (probe + restore fence) and DA1 replies seen (by the probe,
-/// the reader or the restore). Restore is fenced once every DA1 we sent was answered: if a
-/// startup probe was abandoned, its DA1 reply is still in flight before the fence's.
+/// The DA1 queries sent this session, by the probe and the restore fence, and the DA1
+/// replies seen by the probe, the reader or the restore. The restore fence counts as
+/// answered once every DA1 we sent was answered, because the reply to an abandoned startup
+/// probe's DA1 arrives before the reply to the fence.
 static DA1_SENT: AtomicU64 = AtomicU64::new(0);
 static DA1_SEEN: AtomicU64 = AtomicU64::new(0);
 const FENCE_TIMEOUT: Duration = Duration::from_millis(300);
-/// DA1: the terminal answers after processing everything sent before it.
+/// A DA1 query. The terminal answers it after processing everything sent before it.
 const FENCE: &[u8] = b"\x1b[c";
 
-/// Checked by the writer under `TTY_WRITE_LOCK` before every piece.
+/// The writer checks this under `TTY_WRITE_LOCK` before every piece.
 pub fn restore_started() -> bool {
     RESTORE_STARTED.load(Ordering::SeqCst)
 }
@@ -168,7 +172,7 @@ pub fn note_da1_sent() {
     DA1_SENT.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Called for every DA1 reply parsed (probe, reader thread, restore).
+/// The probe, the reader thread and the restore call this for every DA1 reply they parse.
 pub fn note_da1_seen() {
     DA1_SEEN.fetch_add(1, Ordering::SeqCst);
 }
@@ -177,8 +181,9 @@ fn fence_answered() -> bool {
     DA1_SEEN.load(Ordering::SeqCst) >= DA1_SENT.load(Ordering::SeqCst)
 }
 
-/// Pure: the full restore sequence. `extra` is renderer/platform teardown (e.g. `a=d,d=A`).
-/// `mid_frame` closes a half-written APC and the open synchronized update first.
+/// Builds the full restore sequence and has no side effects. `extra` holds the teardown
+/// bytes of the renderer and the platform output, such as `a=d,d=A`. With `mid_frame`,
+/// the sequence first closes a half-written APC and the open synchronized update.
 pub fn restore_bytes(modes: &ModeSet, extra: &[u8], mid_frame: bool) -> Vec<u8> {
     let mut b = Vec::new();
     if mid_frame {
@@ -198,28 +203,30 @@ pub fn restore_bytes(modes: &ModeSet, extra: &[u8], mid_frame: bool) -> Vec<u8> 
 /// How far the terminal got with what we sent, when the cleanups run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caught {
-    /// It answered the restore fence: it has processed every earlier byte.
+    /// It answered the restore fence, so it has processed every earlier byte.
     Up,
-    /// The restore bytes were written but the fence went unanswered (a stopped terminal,
-    /// a stalled link): it may still read what we sent before, later.
+    /// The restore bytes were written but the fence went unanswered, as with a stopped
+    /// terminal or a stalled link. The terminal may still read what we sent, later.
     Stalled,
     /// Writing failed (the terminal is gone) or there was no session.
     Gone,
 }
 
-/// Registers a callback run by `emergency_restore` after the terminal has processed
-/// everything we sent, or given up on (e.g. unlinking shm objects it never read).
+/// Registers a callback that `emergency_restore` runs once the terminal has processed
+/// everything we sent, or once the restore has given up waiting for it. The kitty renderer
+/// uses one to unlink the shm objects the terminal never read.
 pub fn on_emergency(f: impl Fn(Caught) + Send + 'static) {
     lock(&CLEANUPS).push(Box::new(f));
 }
 
-/// Restores the terminal if a session is active. Idempotent and once-and-wait: a caller
-/// that arrives while another thread is restoring blocks until that restore is complete.
+/// Restores the terminal if a session is active. The restore runs once. A caller that
+/// arrives while another thread is restoring blocks until that restore is complete, and a
+/// later call does nothing.
 ///
-/// Order matters: restore bytes + a DA1 fence go out first; once the fence reply is back
-/// the terminal has consumed every earlier image command (so no shm object is unlinked
-/// before it was read, and no late error reply gets echoed onto the user's shell). Only
-/// then termios is restored, cleanups run, and fds 1/2 go back.
+/// The restore bytes and a DA1 fence go out first. Once the reply to the fence is back,
+/// the terminal has consumed every earlier image command, so no shm object is unlinked
+/// before it was read and no late error reply is echoed onto the user's shell. Only then
+/// does the restore put termios back, run the cleanups and return fds 1 and 2.
 pub fn emergency_restore() {
     let Some(em) = EMERGENCY.begin(RESTORE_WAIT) else {
         return;
@@ -252,7 +259,7 @@ pub fn emergency_restore() {
     }
     let caught = match (&written, fenced) {
         (Ok(()), true) => Caught::Up,
-        // Not draining (a full pty buffer) is a stall too, not a vanished terminal.
+        // A terminal that is not reading (a full pty buffer) has stalled too, not vanished.
         (Ok(()), false) => Caught::Stalled,
         (Err(e), _) if e.kind() == io::ErrorKind::TimedOut => Caught::Stalled,
         (Err(_), _) => Caught::Gone,
@@ -297,12 +304,12 @@ fn write_with_deadline(fd: &OwnedFd, mut bytes: &[u8], deadline: Instant) -> io:
     Ok(())
 }
 
-/// Waits until every DA1 we sent (the fence last) was answered: via the reader thread
-/// when it runs, else by reading the tty directly.
+/// Waits until every DA1 we sent was answered, the fence being the last. The reader
+/// thread sees the replies while it runs. Otherwise this reads the tty directly.
 fn wait_fence(tty: &OwnedFd) -> bool {
     let deadline = Instant::now() + FENCE_TIMEOUT;
-    // The reader may be stopped while we wait (normal shutdown racing a second signal);
-    // then the reply is still queued on the tty and we read it ourselves.
+    // The reader may be stopped while we wait, when a normal shutdown races a second
+    // signal. The reply is then still queued on the tty and we read it ourselves.
     while READER_ACTIVE.load(Ordering::SeqCst) {
         if fence_answered() {
             return true;
@@ -360,8 +367,8 @@ pub struct TtySession {
 }
 
 impl TtySession {
-    /// Opens /dev/tty, enters raw mode and the alt screen, hides the cursor, and redirects
-    /// fds 1/2 to `log` (from here on `eprintln!` is the logger).
+    /// Opens /dev/tty, enters raw mode and the alternate screen, hides the cursor, and
+    /// redirects fds 1 and 2 to `log`. From here on `eprintln!` is the logger.
     pub fn enter(log: &Path) -> io::Result<Self> {
         let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
         let log_file = File::create(log)?;
@@ -391,7 +398,8 @@ impl TtySession {
         let mut raw = orig;
         raw.make_raw();
         tcsetattr(&session.tty, OptionalActions::Now, &raw)?;
-        // Drop stale input (e.g. late probe replies addressed to a killed earlier instance).
+        // Drop stale input, such as late probe replies addressed to a killed earlier
+        // instance.
         let _ = tcflush(&session.tty, QueueSelector::IFlush);
         write_all_fd(&session.tty, b"\x1b[?1049h\x1b[?25l")?;
         rustix::stdio::dup2_stdout(log_file.as_fd())?;

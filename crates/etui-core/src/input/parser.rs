@@ -1,7 +1,8 @@
-//! Byte-level terminal input parser. Never stalls: anything unknown is dropped.
+//! A byte-level parser for terminal input. It never stalls, because it drops anything it
+//! does not know.
 //!
-//! Invariant (tested): feeding byte by byte yields the same events as feeding the whole
-//! buffer at once, modulo how adjacent `Text` runs are split.
+//! A test checks that feeding it byte by byte gives the same events as feeding it the
+//! whole buffer at once, apart from where adjacent `Text` runs are split.
 
 use super::keys;
 use super::{
@@ -11,7 +12,8 @@ use super::{
 const MAX_SEQ: usize = 4096;
 const MAX_STR: usize = 1 << 16;
 const PASTE_END: &[u8] = b"\x1b[201~";
-/// A bracketed paste larger than this is dropped (logged, never typed in as keys).
+/// The parser drops a bracketed paste larger than this. It logs the drop and never types
+/// the paste in as keys.
 pub const MAX_PASTE: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,10 +30,10 @@ enum State {
     Csi,
     Ss3,
     Str(StrKind),
-    /// Saw ESC inside a string; `\` terminates it.
+    /// ESC was seen inside a string, and `\` now terminates the string.
     StrEsc(StrKind),
     Paste,
-    /// A paste grew past the cap: its bytes are dropped up to `CSI 201~`.
+    /// A paste grew past the cap, so its bytes are dropped up to `CSI 201~`.
     PasteDiscard,
 }
 
@@ -44,7 +46,7 @@ pub struct Parser {
     /// The kitty keyboard protocol (with event types) is active, so releases will follow.
     kitty_kbd: bool,
     paste_cap: usize,
-    /// Bytes of the paste being discarded (for the log line).
+    /// The size in bytes of the paste being discarded, for the log line.
     discarded: usize,
 }
 
@@ -75,14 +77,14 @@ impl Parser {
         self.paste_cap = bytes;
     }
 
-    /// Inside a bracketed paste (`CSI 200~` seen, `CSI 201~` not yet).
+    /// True inside a bracketed paste: `CSI 200~` was seen and `CSI 201~` was not yet.
     pub fn paste_pending(&self) -> bool {
         matches!(self.state, State::Paste | State::PasteDiscard)
     }
 
-    /// Gives up on an unterminated bracketed paste: everything buffered since `CSI 200~`
-    /// is parsed again as ordinary input (keys typed meanwhile become keys again). A paste
-    /// already over the cap is dropped instead: it is never replayed as keystrokes.
+    /// Gives up on an unterminated bracketed paste and parses everything buffered since
+    /// `CSI 200~` again as ordinary input, so that keys typed meanwhile become keys again.
+    /// A paste already over the cap is dropped instead, and never replayed as keystrokes.
     pub fn abort_paste(&mut self, out: &mut Vec<TermEvent>) {
         if self.state == State::PasteDiscard {
             eprintln!(
@@ -104,7 +106,8 @@ impl Parser {
         self.flush_text(out);
     }
 
-    /// A lone ESC is waiting: the caller should call `flush_timeout` after ~50 ms of quiet.
+    /// True while a lone ESC is waiting. The caller should call `flush_timeout` after about
+    /// 50 ms without input.
     pub fn esc_pending(&self) -> bool {
         self.state == State::Escape
     }
@@ -195,9 +198,9 @@ impl Parser {
                     self.state = State::Ground;
                     out.push(TermEvent::Paste(text));
                 } else if self.seq.len() > self.paste_cap {
-                    // Too big to be anything but a paste: never type it in as keys
-                    // (an app's single-key shortcuts would fire). Drop it to its end,
-                    // keeping only enough bytes to spot `CSI 201~`.
+                    // Too big to be anything but a paste. Never type it in as keys,
+                    // because an app's single-key shortcuts would fire. Drop it to its
+                    // end and keep only enough bytes to spot `CSI 201~`.
                     self.discarded = self.seq.len();
                     let keep = self.seq.len() - (PASTE_END.len() - 1);
                     self.seq.drain(..keep);
@@ -428,7 +431,7 @@ fn event_kind(t: u32) -> KeyKind {
     }
 }
 
-/// Legacy C0 control byte → key.
+/// Maps a legacy C0 control byte to a key.
 fn control_key(b: u8) -> Option<(KeyCode, Mods)> {
     let ctrl = Mods(Mods::CTRL);
     Some(match b {
@@ -499,7 +502,8 @@ fn mouse(p: &Params, release: bool) -> Option<TermEvent> {
     }))
 }
 
-/// CSI parameters: `;`-separated, each with `:`-separated sub-parameters (empty = None).
+/// CSI parameters, separated by `;`. Each has sub-parameters separated by `:`, and an
+/// empty sub-parameter is `None`.
 struct Params(Vec<Vec<Option<u32>>>);
 
 impl Params {

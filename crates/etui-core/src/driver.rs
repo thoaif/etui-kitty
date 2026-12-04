@@ -1,4 +1,6 @@
-//! Event-driven driver: tty session → probe → input → `ctx.run_ui` → `Renderer` → writer.
+//! The event-driven driver. It enters the tty session and probes the terminal, then loops:
+//! it takes input, calls `ctx.run_ui`, gives the output to the `Renderer` and submits the
+//! encoded frame to the writer.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -34,14 +36,15 @@ pub struct Geometry {
     pub native_ppp: f32,
 }
 
-/// Sanity bounds: a bogus size report must not make us allocate a giant canvas.
+/// Upper bounds, so that a bogus size report cannot make us allocate a giant canvas.
 pub const MAX_CANVAS_PX: u32 = 8192;
 pub const MAX_CELL_PX: u32 = 128;
 
 impl Geometry {
-    /// Pixel size from TIOCGWINSZ when plausible, else `CSI 14t`/`16t` replies, else 8×16 cells.
-    /// Cells are clamped to `MAX_CELL_PX`, and the canvas to `MAX_CANVAS_PX` per side (by
-    /// using fewer columns/rows, so tiles stay aligned with the real cells).
+    /// Takes the pixel size from TIOCGWINSZ when it is plausible, otherwise from the
+    /// `CSI 14t` and `16t` replies, otherwise from cells of 8×16 px. Cells are clamped to
+    /// `MAX_CELL_PX`. The canvas is clamped to `MAX_CANVAS_PX` per side by using fewer
+    /// columns or rows, so that tiles stay aligned with the real cells.
     pub fn new(ws: Winsize, caps: &Caps, scale: Option<f32>) -> Self {
         let cols = u32::from(ws.ws_col).max(1);
         let rows = u32::from(ws.ws_row).max(1);
@@ -99,13 +102,13 @@ pub struct RenderStats {
     pub redrawn: usize,
     /// Tiles whose content changed in this pass.
     pub changed: usize,
-    /// Getting the pixels under the UI (e.g. repainting an app's canvas).
+    /// Getting the pixels under the UI, for example by repainting an app's canvas.
     pub underlay_ms: f64,
     /// Copying those pixels (or the panel colour) into the framebuffer.
     pub copy_ms: f64,
     /// Deciding whether the pass changed anything (comparing shapes).
     pub cmp_ms: f64,
-    /// Nothing changed since the last raster: no raster, no hashing.
+    /// Nothing changed since the last raster, so the pass did no raster and no hashing.
     pub skipped: bool,
 }
 
@@ -122,39 +125,40 @@ pub struct EncodeStats {
 pub trait Renderer {
     /// Queries appended to the startup probe batch.
     fn probe_queries(&mut self) -> Vec<u8>;
-    /// Image ids of the graphics queries in `probe_queries` (used to tell our probe replies
-    /// from stale ones).
+    /// The image ids of the graphics queries in `probe_queries`. The probe uses them to
+    /// tell our replies from stale ones.
     fn probe_gfx_ids(&self) -> Vec<u32> {
         Vec::new()
     }
     fn probe_result(&mut self, caps: &Caps) -> Result<(), String>;
     fn configure(&mut self, geom: &Geometry);
-    /// Rasterise and accumulate damage. Must clear `out.textures_delta`.
+    /// Rasterises `out` and accumulates damage. Must clear `out.textures_delta`.
     fn render(
         &mut self,
         ctx: &egui::Context,
         out: &mut egui::FullOutput,
         geom: &Geometry,
     ) -> RenderStats;
-    /// Something to send (checked whenever the driver wakes up).
+    /// True when there is something to send. The driver checks it whenever it wakes up.
     fn has_damage(&self) -> bool;
-    /// A time at which `has_damage` may become true without a new pass (e.g. a delayed
-    /// follow-up write); the driver wakes up then.
+    /// A time at which `has_damage` may become true without a new pass, for example for a
+    /// delayed follow-up write. The driver wakes up then.
     fn wake_at(&self) -> Option<Instant> {
         None
     }
-    /// Encode all accumulated damage into `buf` (only called when the writer is idle).
+    /// Encodes all accumulated damage into `buf`. The driver calls it only when the writer
+    /// is idle.
     fn encode(&mut self, buf: &mut Vec<u8>) -> EncodeStats;
-    /// Bytes appended after a submitted frame (after `SYNC_END`), e.g. a query whose
-    /// answer says the terminal has caught up.
+    /// Appends bytes that follow a submitted frame, after `SYNC_END`, such as a query
+    /// whose answer says the terminal has caught up.
     fn trailer(&mut self, _buf: &mut Vec<u8>) {}
-    /// False while the terminal is too far behind: the driver runs no pass (input keeps
-    /// accumulating) until this turns true again, or `wake_at` passes.
+    /// False while the terminal is too far behind. The driver then runs no pass, and
+    /// input keeps accumulating, until this turns true again or `wake_at` passes.
     fn ready_for_pass(&mut self) -> bool {
         true
     }
     fn on_reply(&mut self, reply: &Reply);
-    /// Bytes for the restore sequence (e.g. delete all images).
+    /// Bytes for the restore sequence, such as the command that deletes all images.
     fn teardown_bytes(&self) -> Vec<u8>;
     fn shutdown(&mut self);
 }
@@ -177,9 +181,10 @@ impl std::fmt::Debug for ScaleFn {
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
-    /// Points-to-pixels scale; overrides `scale_fn`.
+    /// The points-to-pixels scale. It overrides `scale_fn`.
     pub scale: Option<f32>,
-    /// The app's own scale policy, from the geometry (used when `scale` is unset).
+    /// The app's own scale policy, which computes the scale from the geometry. Used when
+    /// `scale` is unset.
     pub scale_fn: Option<ScaleFn>,
     pub legacy_kbd: bool,
     /// Where fds 1 and 2 go while the session is active, so prints can't corrupt the
@@ -191,8 +196,8 @@ pub struct RunOptions {
 }
 
 impl RunOptions {
-    /// Options from the `ETUI_*` environment variables. Without `ETUI_LOG` nothing is
-    /// logged: `log` is `/dev/null`.
+    /// Options from the `ETUI_*` environment variables. Without `ETUI_LOG`, `log` is
+    /// `/dev/null` and nothing is logged.
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let flag = |k: &str| var(k).is_some_and(|v| v != "0");
@@ -221,11 +226,13 @@ pub enum Wake {
     WriterIdle,
 }
 
-/// An unterminated bracketed paste is given up after this long (see `Parser::abort_paste`).
+/// The input thread gives up on an unterminated bracketed paste after this long (see
+/// `Parser::abort_paste`).
 const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The input thread; `stop` wakes it through a pipe in its poll set and joins it, so no
-/// thread is left reading the tty (and eating typeahead) after `run_ui` returns.
+/// The input thread. `stop` wakes it through a pipe in its poll set and joins it, so that
+/// no thread is left reading the tty, and taking what the user types next, after `run_ui`
+/// returns.
 struct Reader {
     stop_tx: Option<OwnedFd>,
     thread: Option<JoinHandle<()>>,
@@ -333,8 +340,8 @@ fn reader_loop(tty: &std::fs::File, stop: &OwnedFd, parser: &mut Parser, tx: &Se
     }
 }
 
-/// In-band resize reports are only hints: the kernel's TIOCGWINSZ (which the terminal sets
-/// before reporting) wins when it carries plausible pixel sizes.
+/// An in-band resize report is only a hint. The kernel's TIOCGWINSZ, which the terminal
+/// sets before it reports, is used instead when it carries plausible pixel sizes.
 fn pick_winsize(kernel: Option<Winsize>, report: Winsize) -> Winsize {
     match kernel {
         Some(k)
@@ -371,7 +378,8 @@ fn geometry(ws: Winsize, caps: &Caps, opts: &RunOptions) -> Geometry {
     g
 }
 
-/// Runs `ui` until the app closes (`ViewportCommand::Close`) or a terminating signal.
+/// Runs `ui` until the app closes (`ViewportCommand::Close`) or a terminating signal
+/// arrives.
 pub fn run_ui(
     opts: RunOptions,
     renderer: impl Renderer,
@@ -380,10 +388,10 @@ pub fn run_ui(
     run_app(opts, renderer, ui)
 }
 
-/// Runs `app` until it closes (`ViewportCommand::Close`) or a terminating signal.
+/// Runs `app` until it closes (`ViewportCommand::Close`) or a terminating signal arrives.
 pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App) -> io::Result<()> {
-    // Signals first: a SIGTERM that lands while the terminal is half set up must still
-    // lead to a restore, not to the default action.
+    // Signals come first, because a SIGTERM that arrives while the terminal is half set up
+    // must still lead to a restore, not to the default action.
     let (tx, rx): (Sender<Wake>, Receiver<Wake>) = mpsc::channel();
     let signals = crate::signals::install(tx.clone())?;
     if crate::signals::quit_requested() {
@@ -488,13 +496,14 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
 
     while !quit {
         // 5. Wait for something to do. While the renderer is not ready (the terminal is
-        // behind) no pass is scheduled: its reply or `wake_at` wakes us.
+        // behind) no pass is scheduled, and the terminal's reply or `wake_at` wakes us.
         let ready = renderer.ready_for_pass();
         let pass_at = next_pass.filter(|_| ready).map(|t| match last_pass {
             Some(l) => t.max(l + min_gap),
             None => t,
         });
-        // Renderer follow-ups only matter when they can be written; WriterIdle wakes us.
+        // A renderer follow-up only matters when it can be written, and WriterIdle wakes us
+        // for that.
         let renderer_at = writer.is_idle().then(|| renderer.wake_at()).flatten();
         let deadline = match (pass_at, renderer_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -676,9 +685,9 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
         }
     }
 
-    // 8. Shutdown. Pixels are about to be deleted, so only pending control bytes
-    // (e.g. an OSC 52 copy) still go out. Every wait is bounded: the terminal may have
-    // stopped reading (stopped kitty, stalled SSH).
+    // 8. Shutdown. Pixels are about to be deleted, so only pending control bytes, such as
+    // an OSC 52 copy, still go out. Every wait has a time limit, because the terminal may
+    // have stopped reading (a stopped kitty, a stalled SSH link).
     if writer.wait_idle(Duration::from_millis(500)) && !ctrl.is_empty() {
         writer.submit(std::mem::take(&mut ctrl));
     }
@@ -701,7 +710,7 @@ pub fn run_app(opts: RunOptions, mut renderer: impl Renderer, mut app: impl App)
 /// after a release makes a slider jump there), and a press released in the same pass is
 /// never seen as held (a scrub bar that acts while the button is down ignores the click).
 /// All of these happen when kitty delivers several reports in one read.
-/// Returns where to cut the pass; the rest goes to the next pass.
+/// Returns where to cut the pass. The rest goes to the next pass.
 fn release_split(events: &[egui::Event]) -> Option<usize> {
     let is_move = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_));
     let is_press = |e: &egui::Event| matches!(e, egui::Event::PointerButton { pressed: true, .. });
@@ -812,7 +821,8 @@ mod tests {
             Some(2)
         );
         assert_eq!(release_split(&[btn(false)]), None);
-        // Motion after a release (e.g. a synthesised release, then the move) waits too.
+        // Motion after a release waits too, for example a synthesised release followed by
+        // the move.
         assert_eq!(release_split(&[btn(false), moved.clone()]), Some(1));
         // A press and its release never share a pass: a click is two passes.
         assert_eq!(release_split(&[btn(true), btn(false)]), Some(1));

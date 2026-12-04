@@ -1,6 +1,7 @@
-//! Writer thread: one frame buffer in flight, written in 64 KB pieces under
-//! `TTY_WRITE_LOCK`; the driver only submits when idle (latest-wins happens upstream,
-//! where damage keeps accumulating while a frame is being written).
+//! The writer thread. It writes one frame buffer at a time, in 64 KB pieces, and takes
+//! `TTY_WRITE_LOCK` for each piece. The driver submits a frame only when the writer is
+//! idle. While a frame is being written, damage keeps accumulating in the renderer, so
+//! the next frame carries the newest state.
 
 use std::fs::File;
 use std::io::Write;
@@ -90,7 +91,7 @@ impl Writer {
         !self.shared.0.lock().unwrap().busy
     }
 
-    /// Only call when idle.
+    /// Hands `buf` to the writer thread. Call it only when the writer is idle.
     pub fn submit(&self, buf: Vec<u8>) {
         let (m, cv) = &*self.shared;
         let mut slot = m.lock().unwrap();
@@ -100,7 +101,7 @@ impl Writer {
         cv.notify_all();
     }
 
-    /// Waits until the in-flight frame is written; false on timeout.
+    /// Waits until the frame being written is done. Returns false on timeout.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let (m, cv) = &*self.shared;
         let slot = m.lock().unwrap();
@@ -108,9 +109,10 @@ impl Writer {
         !slot.busy
     }
 
-    /// Lets the in-flight frame finish (up to `timeout`), then stops the thread. A writer
-    /// stuck in `write` (terminal not draining) is left behind rather than joined; it can't
-    /// write anything once restore has started. Returns whether it was joined.
+    /// Lets the frame being written finish, for up to `timeout`, then stops the thread. A
+    /// writer blocked in `write` because the terminal is not reading is left running, not
+    /// joined. It cannot write anything once restore has started. Returns whether the
+    /// thread was joined.
     pub fn finish(mut self, timeout: Duration) -> bool {
         let idle = self.wait_idle(timeout);
         {

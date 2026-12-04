@@ -23,9 +23,9 @@ dirty tiles
 writer thread → /dev/tty                         etui-core   writer.rs
 ```
 
-Input goes the other way: bytes from `/dev/tty` are parsed into terminal events
-(`input/parser.rs`), translated into `egui::Event`s (`input/translate.rs`), and handed to the
-next pass.
+Input goes the other way. `input/parser.rs` parses bytes from `/dev/tty` into terminal
+events, `input/translate.rs` translates those into `egui::Event`s, and the driver hands
+them to the next pass.
 
 ## Crates
 
@@ -39,7 +39,7 @@ next pass.
 | Module | Role |
 |---|---|
 | `tty` | Raw mode, alternate screen, terminal modes, and the restore path. |
-| `signals` | SIGWINCH becomes a resize; SIGTERM, SIGINT and SIGHUP become a clean quit. |
+| `signals` | SIGWINCH becomes a resize, and SIGTERM, SIGINT and SIGHUP become a clean quit. |
 | `probe` | One batch of queries at startup that finds out what the terminal supports. |
 | `input` | Byte parser, key tables, and translation to egui events. |
 | `driver` | `Geometry`, `RunOptions`, the `Renderer` trait and the frame loop. |
@@ -61,19 +61,19 @@ An app that is doing nothing runs no passes and uses no CPU.
 
 A pass builds a `RawInput` (screen size in points, time, focus, the queued events), calls
 `ctx.run_ui`, handles the platform output, and gives the `FullOutput` to
-`Renderer::render`. The next pass is scheduled from egui's `repaint_delay`. Passes are capped
-at `RunOptions::max_fps` (60 by default); an `App` can ask for a longer interval with
+`Renderer::render`. The driver schedules the next pass from egui's `repaint_delay` and caps
+passes at `RunOptions::max_fps` (60 by default). An `App` can ask for a longer interval with
 `frame_interval`.
 
-Rendering and writing are decoupled. The driver asks the renderer to encode only when the
-writer thread is idle. While a frame is being written, later passes keep adding to the set of
-dirty tiles, so the next frame always carries the newest state and a slow terminal never
+Passes do not wait for the writer. The driver asks the renderer to encode only when the
+writer thread is idle. While the writer is busy with a frame, later passes keep adding to
+the set of dirty tiles, so the next frame carries the newest state and a slow terminal never
 builds a queue.
 
-One detail matters for correctness. kitty can deliver several mouse reports in one read, and
-egui handles a pointer release badly when it shares a pass with motion or with its own press
-(a drag loses its last step, a slider jumps, a press is never seen as held). `release_split`
-cuts the event list so that a release gets a pass of its own.
+kitty can deliver several mouse reports in one read, and egui mishandles a pointer release
+that shares a pass with motion or with its own press: a drag loses its last step, a slider
+jumps, a press is never seen as held. `release_split` cuts the event list so that a release
+gets a pass of its own.
 
 ## The terminal session
 
@@ -92,8 +92,9 @@ The session then turns on:
 
 ### Restoring the terminal
 
-The terminal is restored when the session is dropped, on a panic (through a panic hook), and
-on SIGTERM, SIGINT or SIGHUP. All three use one code path, `tty::emergency_restore`:
+etui-core restores the terminal when the session is dropped, on a panic (through a panic
+hook), and on SIGTERM, SIGINT or SIGHUP. All three use one code path,
+`tty::emergency_restore`:
 
 1. Write the restore sequence (delete all images, turn the modes off, leave the alternate
    screen), followed by a DA1 query (`CSI c`) as a fence.
@@ -102,13 +103,14 @@ on SIGTERM, SIGINT or SIGHUP. All three use one code path, `tty::emergency_resto
 3. Restore termios, run the registered cleanups (unlink shared memory that was never read),
    and put file descriptors 1 and 2 back.
 
-Without the fence, a late error reply from kitty would be echoed onto the user's shell prompt.
+Without the fence, the tty would echo a late error reply from kitty onto the user's shell
+prompt.
 
 The restore runs once. A second caller (a second signal, a panic during restore) waits for
 the first to finish. The writer checks a flag before every 64 KB piece, so it stops as soon
 as a restore begins, and the restore closes a half-written escape sequence first.
 
-Every wait is bounded. If the terminal has stopped reading, the restore gives up on the
+Every wait has a time limit. If the terminal has stopped reading, the restore gives up on the
 escape sequences after 500 ms and still restores termios, which is a kernel setting.
 
 ## The capability probe
@@ -124,13 +126,13 @@ escape sequences after 500 ms and still restores termios, which is a kernel sett
 - an OSC 22 query (pointer shapes).
 
 The graphics queries use image ids that are unique to the process. A DA1 reply counts as the
-fence only after those ids were answered, so replies addressed to an earlier, killed instance
-are discarded.
+fence only after the terminal has answered those ids, so the probe discards replies
+addressed to an earlier, killed instance.
 
 ## Input
 
-`input/parser.rs` is a byte-level parser written for this project. It never stalls: anything
-it does not know is dropped. It handles:
+`input/parser.rs` is a byte-level parser written for this project. It never stalls, because
+it drops anything it does not know. It handles:
 
 - kitty keyboard reports (`CSI … u`) with event types, alternate keys and associated text;
 - legacy key encodings, with a 50 ms timeout to tell a lone Esc from the start of a sequence;
@@ -139,26 +141,26 @@ it does not know is dropped. It handles:
 - focus and in-band resize reports;
 - replies to queries: kitty graphics (APC), DECRPM, DA1, XTVERSION, OSC 22, `CSI … t`.
 
-A tested invariant: feeding the parser one byte at a time gives the same events as feeding it
+A test checks that feeding the parser one byte at a time gives the same events as feeding it
 the whole buffer.
 
 `input/translate.rs` turns those events into `egui::Event`s. The parts that are not obvious:
 
-- Modifiers are sent as `Event::ModifiersChanged`, which egui requires.
+- It sends modifiers as `Event::ModifiersChanged`, which egui requires.
 - Ctrl+C and Ctrl+X become `Copy` and `Cut`. Bracketed paste becomes `Paste`. Ctrl+V pastes
   the text the app last copied, because a terminal does not paste on Ctrl+V.
-- Legacy key encodings never report a release, so one is synthesised.
-- If the terminal reports motion with no button held while a press is outstanding, the lost
-  release is emitted first, so a drag cannot get stuck.
-- Mouse coordinates in pixel mode are 0-based in kitty. Other terminals are assumed to be
+- Legacy key encodings never report a release, so it synthesises one.
+- If the terminal reports motion with no button held while a press is outstanding, it emits
+  the lost release first, so a drag cannot get stuck.
+- Mouse coordinates in pixel mode are 0-based in kitty. It assumes that other terminals are
   1-based.
 
 ## Platform output
 
 `platform.rs` handles two things from egui's `PlatformOutput`: copied text goes to the system
 clipboard with OSC 52, and the cursor icon becomes a pointer shape with OSC 22 (sent only
-when it changes). A `ViewportCommand::Close` on the root viewport ends the loop. Other
-commands, such as opening a URL, are ignored.
+when it changes). A `ViewportCommand::Close` on the root viewport ends the loop. The driver
+ignores other commands, such as opening a URL.
 
 ## The `Renderer` trait
 
@@ -183,12 +185,12 @@ framebuffer with the panel colour (or the underlay, below) and draws egui's tess
 shapes over it. The result is opaque premultiplied RGBA, which is what kitty's `f=32`
 expects.
 
-After tessellation, meshes with a non-finite span or spanning more than 4096 px are
-clipped to canvas-aligned rectangles. Each rectangle is at most 4092 px per side,
-leaving room for a one-pixel margin and rounding while keeping the rasteriser at full
-subpixel precision. Clipping interpolates vertex colours and texture coordinates.
-When both redraws clip a mesh, they use the same rectangle boundaries and apply their
-own pixel clips.
+After tessellation, `raster.rs` clips every mesh whose span is not finite or is more than
+4096 px to canvas-aligned rectangles. Each rectangle is at most 4092 px per side. That
+leaves room for a one-pixel margin and for rounding, and keeps the rasteriser at its full
+subpixel precision. Clipping interpolates vertex colours and texture coordinates. When a
+partial and a full redraw both clip a mesh, they use the same rectangle boundaries and
+each applies its own pixel clip.
 
 A clipped mesh is not drawn exactly like the unclipped one. In the clipping test, text and
 anti-aliased geometry differed by at most 2 of 255 per channel, but one pixel of a long
@@ -203,36 +205,36 @@ by a whole pixel in places.
 egui hands over every shape on every pass and does not say what changed. `canvas.rs` keeps
 the shapes it drew last and compares the new list with them:
 
-1. Shapes that are equal at the start and at the end of both lists are left out. What
-   remains in the middle is paired by position when nothing was added or removed, and is
-   taken as changed altogether otherwise.
+1. It leaves out the shapes that are equal at the start and at the end of both lists. It
+   pairs what remains in the middle by position when nothing was added or removed, and
+   takes all of it as changed otherwise.
 2. Each changed shape, old and new, marks the tiles it can reach: its clip rectangle
    intersected with its bounds, plus a margin for anti-aliasing.
-3. The marked tiles are merged into rectangles. Each rectangle is filled with the
-   background again, and every shape that reaches it is drawn again, clipped to it.
-4. Only the marked tiles are hashed.
+3. It merges the marked tiles into rectangles, fills each rectangle with the background
+   again, and draws every shape that reaches the rectangle again, clipped to it.
+4. It hashes only the marked tiles.
 
-A pixel outside the marked tiles is covered by the same shapes in the same order as
-before, so it keeps its colour. The cost of a pass follows the size of the change, not the
-size of the window.
+A pixel outside the marked tiles lies under the same shapes in the same order as before,
+so it keeps its colour. The cost of a pass depends on the size of the change, not the size
+of the window.
 
-A pass that marks no tile is skipped: no raster, no hashing. egui asks for several
-follow-up passes after most input, and nearly all of them end here.
+A pass that marks no tile does no raster and no hashing. egui asks for several follow-up
+passes after most input, and nearly all of them end here.
 
-The whole canvas is redrawn when the shapes are not the only thing that differs: after a
-resize, and when the scale, the panel colour, the tessellation options, the underlay's
-generation or the font atlas change. A change to any other texture redraws the shapes that
-use it.
+`canvas.rs` redraws the whole canvas when the shapes are not the only thing that differs:
+after a resize, and when the scale, the panel colour, the tessellation options, the
+underlay's generation or the font atlas change. A change to any other texture redraws the
+shapes that use it.
 
 Two things in egui 0.37 need care, and `tests/partial_redraw.rs` checks both on every
 shape it sees:
 
 - A text shape's bounds do not include the selection highlight. The bounds of its rows do,
-  so those are used.
-- A very sharp corner of a closed outline (`Path`, `Band` and the two Bézier shapes) is
-  drawn arbitrarily far outside the shape's bounds, and egui's own culling trusts those
-  bounds. Such a shape is tessellated to find where it draws, and it keeps its own clip
-  rectangle when a region is redrawn.
+  so `canvas.rs` uses those.
+- egui draws a sharp corner of a closed outline (`Path`, `Band` and the two Bézier shapes)
+  outside the shape's bounds, further out the sharper the corner is, and its own culling
+  trusts those bounds. `canvas.rs` tessellates such a shape to find where it draws, and
+  the shape keeps its own clip rectangle when a region is redrawn.
 
 A partial redraw can differ from a full one by rounding. The rasteriser interpolates
 colours and texture coordinates in steps from where it starts on a triangle, and the edge
@@ -243,21 +245,22 @@ clipped in only one of the redraws, with the differences described under
 [Rasterising](#rasterising): 4 of 255 seen on one pixel of a long thin line, and a whole
 pixel in places along a hard diagonal edge.
 
-`ETUI_PARTIAL=0` turns partial redraw off: every pass that changes something redraws the
-whole canvas.
+`ETUI_PARTIAL=0` turns partial redraw off. Every pass that changes something then redraws
+the whole canvas.
 
 ### Tiles and damage
 
-The canvas is cut into tiles of about 128 px, aligned to character cells. After a raster,
-each redrawn tile is hashed with xxh3 and compared with its last hash. With 16 or more
-redrawn tiles the hashing runs on several threads (see [Threads](#threads)); the
-comparison always runs on the calling thread. Tiles that changed are marked dirty, and the
-set keeps growing until the next encode. A tile can be redrawn and come out the same,
-because tiles are marked by the bounds of what changed; the hash keeps it from being sent.
+`damage.rs` cuts the canvas into tiles of about 128 px, aligned to character cells. After a
+raster, it hashes each redrawn tile with xxh3 and compares the hash with the tile's last
+one. With 16 or more redrawn tiles the hashing runs on several threads (see
+[Threads](#threads)), and the comparison runs on the calling thread. It marks the tiles
+that changed as dirty, and the set keeps growing until the next encode. A redrawn tile can
+come out the same, because a pass marks tiles by the bounds of what changed. The hash keeps
+such a tile from being sent.
 
 Each tile is its own kitty image with a fixed id. To update a tile, the renderer moves the
-cursor to the tile's cell and sends the image again with the same image and placement ids;
-kitty replaces it in place:
+cursor to the tile's cell and sends the image again with the same image and placement ids,
+and kitty replaces it in place:
 
 ```
 CSI row ; col H
@@ -267,33 +270,35 @@ APC G a=T, f=32, s=<w>, v=<h>, i=<tile id>, p=1, C=1, q=1, … ; <payload> ST
 A frame is all dirty tiles in one buffer, wrapped in a synchronized update (`CSI ? 2026 h`
 … `CSI ? 2026 l`).
 
-After a resize, `configure` deletes every image (`a=d,d=A`) and rebuilds the tile grid.
-Nothing is sent until the next raster, so the blank framebuffer never reaches the screen.
+After a resize, `configure` deletes every image (`a=d,d=A`) and rebuilds the tile grid. The
+renderer sends nothing until the next raster, so the blank framebuffer never reaches the
+screen.
 
 ### Transports
 
 | Transport | How pixels reach kitty | When |
 |---|---|---|
-| `shm` (`t=s`) | Each tile is written to a new POSIX shared memory object named `/etui-<pid>-<seq>`. The escape sequence carries only the name. kitty unlinks each object after reading it. | kitty on the same machine. |
-| `direct` (`t=d`) | The tile is compressed with zlib level 1 when that makes it smaller, base64-encoded, and sent inline in chunks of 4096 bytes. | Anything else, for example over SSH. |
+| `shm` (`t=s`) | The renderer writes each tile to a new POSIX shared memory object named `/etui-<pid>-<seq>`. The escape sequence carries only the name. kitty unlinks each object after reading it. | kitty on the same machine. |
+| `direct` (`t=d`) | The renderer compresses the tile with zlib level 1 when that makes it smaller, base64-encodes it, and sends it inline in chunks of 4096 bytes. | Anything else, for example over SSH. |
 
 The probe tries both and prefers `shm`. `ETUI_TRANSPORT=shm|direct` overrides the choice.
 
 `<seq>` counts up across the whole process, so two renderers in one process never pick the
-same name. Each name is recorded before its object is created. The exit cleanup runs after
-the restore fence and closes the list of names, so that no object is created after it.
-It then unlinks every object kitty never read, including one that is still being written.
-If the terminal did not answer the fence (it has stalled), the cleanup leaves the unread
-objects instead, for kitty to read if it resumes. An object created just as the cleanup
-ran is unlinked by the thread that created it, which checks the list once more right after
-creating it. A second signal, or a panic on a thread other than the main one, ends the
-process right after the cleanup. A thread that is cut off then, between creating its
-object and unlinking it, leaves that object behind: at most one object per thread.
+same name. The renderer records each name before it creates the object. The exit cleanup
+runs after the restore fence and closes the list of names, so that no thread creates an
+object after it. It then unlinks every object kitty never read, including one that is
+still being written. If the terminal did not answer the fence (it has stalled), the
+cleanup leaves the unread objects instead, for kitty to read if it resumes. A thread that
+creates an object just as the cleanup runs unlinks the object itself, because it checks
+the list once more right after creating it. A second signal, or a panic on a thread other
+than the main one, ends the process right after the cleanup. A thread that is cut off
+then, between creating its object and unlinking it, leaves that object behind. That is at
+most one object per thread.
 
-If creating or writing a shared memory object fails, a half-written object is unlinked and
-the tile is sent `direct` in the same frame, and so is every tile started after it. The
-renderer then stays on `direct` and sends every tile again in the next frame, because kitty
-may never read the objects that frame did write.
+If creating or writing a shared memory object fails, the renderer unlinks the half-written
+object and sends the tile `direct` in the same frame, along with every tile started after
+it. The renderer then stays on `direct` and sends every tile again in the next frame,
+because kitty may never read the objects that the failed frame did write.
 
 ### Threads
 
@@ -302,14 +307,14 @@ with the number of tiles. Writing a tile means copying it out of the framebuffer
 writing its shared memory object, or compressing and base64-encoding it for `direct`. Both
 jobs go through `par::chunks`, which cuts the list of tiles into one contiguous chunk per
 thread, runs the first chunk on the calling thread and the others on scoped threads started
-for that pass, and returns the results in tile order. The hashes are then compared, and the
-escape sequences appended to the frame, on the calling thread, so a frame holds the same
-bytes in the same order as with one thread (apart from the shared memory names).
+for that pass, and returns the results in tile order. The calling thread then compares the
+hashes and appends the escape sequences to the frame. A frame therefore holds the same
+bytes in the same order as with one thread, apart from the shared memory names.
 
-A job is split only when it has 16 tiles or more: hashing counts the tiles the pass
-redrew, writing counts the dirty tiles of the frame. A small change stays on the calling
-thread; the hover in the measurements redraws and sends one or two tiles. A change over a
-wider area can reach 16 tiles, a hover over a wide widget for example, and with
+`par::chunks` splits a job only when it has 16 tiles or more. Hashing counts the tiles the
+pass redrew, and writing counts the dirty tiles of the frame. A small change stays on the
+calling thread: the hover in the measurements redraws and sends one or two tiles. A change
+over a wider area can reach 16 tiles, a hover over a wide widget for example, and with
 `ETUI_PARTIAL=0` every pass that changes something redraws and hashes the whole canvas.
 
 The number of threads, counting the calling one, is `ETUI_THREADS`, or 4 when it is unset,
@@ -324,7 +329,7 @@ took 0.27 ms instead of 0.48 ms on one thread.
 
 `pacing.rs` follows every frame that carried pixels with a small graphics query. kitty
 answers it only after it has processed the frame. At most two frames may be unanswered
-(`ETUI_ACK_MAX`); further passes wait, while input keeps accumulating. `ETUI_ACK=0` turns
+(`ETUI_ACK_MAX`). Further passes wait, while input keeps accumulating. `ETUI_ACK=0` turns
 this off. A terminal that never answers turns it off by itself after three timeouts of one
 second.
 
@@ -352,7 +357,7 @@ which can be built with `RunOptions::from_env()` or by hand.
 
 | Variable | Effect |
 |---|---|
-| `ETUI_LOG=path` | Write the log, and anything the app prints, to this file. Unset: discarded. |
+| `ETUI_LOG=path` | Write the log, and anything the app prints, to this file. When it is unset, both are discarded. |
 | `ETUI_STATS=1` | Log one `[stats]` line per pass. |
 | `ETUI_LOG_EVENTS=1` | Log every terminal input event and egui output event. This includes typed text. |
 | `ETUI_LOG_ACKS=1` | Log every pacing reply and its round-trip time. |
@@ -362,15 +367,16 @@ which can be built with `RunOptions::from_env()` or by hand.
 | `ETUI_MAX_FPS=60` | Cap on passes per second. |
 | `ETUI_ACK=0`, `ETUI_ACK_MAX=2` | Turn pacing off, or change how many frames may be unanswered. |
 | `ETUI_PARTIAL=0` | Redraw the whole canvas on every pass that changes something. |
-| `ETUI_THREADS=4` | Threads that hash and write tiles, counting the calling one, at most one per CPU. Unset, `0` or not a number: 4. `1`: no extra threads. |
+| `ETUI_THREADS=4` | Threads that hash and write tiles, counting the calling one, at most one per CPU. When it is unset, `0` or not a number, the renderer uses 4. `1` means no extra threads. |
 
 ## Measurements
 
-These were measured on 2026-10-23, on an early version that had neither pass skipping nor
+These figures are from 2026-10-23, from an early version that had neither pass skipping nor
 pacing. The machine was a Ryzen 7 7735HS running Linux 6.18, with kitty 0.47.4 under Xvfb.
 Another build was running at the same time, so read the timings as ±50%.
 
-Headless (`render_png --bench`, release build). "Hover" is the pointer moving onto a button.
+The first table is from `render_png --bench` in a release build, without a terminal. "Hover"
+is the pointer moving onto a button.
 
 | Canvas | Scale | Tiles | Raster | Tile hashing | Hover: dirty tiles | Hover: bytes after zlib |
 |---|---|---|---|---|---|---|
@@ -393,9 +399,10 @@ A pass cost 1–4 ms in total at this size.
 
 ### Partial redraw
 
-Measured on 2026-12-03 on the same machine with `render_png --bench` (partial redraw) and
-`render_png --bench --full` (the whole canvas on every pass), release build. The pass is the
-pointer moving onto a button, which changes one or two tiles. Times are medians of 20.
+These figures are from 2026-12-03, on the same machine, from release builds of
+`render_png --bench` (partial redraw) and `render_png --bench --full` (the whole canvas on
+every pass). The pass is the pointer moving onto a button, which changes one or two tiles.
+Times are medians of 20.
 
 | Canvas | Tiles | Redrawn | Raster | Tile hashing | Whole canvas: raster | Whole canvas: hashing |
 |---|---|---|---|---|---|---|
@@ -410,18 +417,20 @@ A pass that changes the whole canvas still costs the whole canvas, and at 4K mos
 is not the raster. Writing all 496 tiles to shared memory took 16–21 ms: 3.5–4 ms to copy
 them out of the framebuffer and 13–17 ms in `write(2)`, where the kernel allocates the
 pages of each new object. In a trial, writing them from four threads took about 6 ms and
-from eight about 4 ms. The renderer wrote them on one thread at that point; the next
+from eight about 4 ms. The renderer wrote them on one thread at that point. The next
 section measures writing them on several.
 
 ### Hashing and writing on several threads
 
-Measured on 2026-12-03 on the same machine with `render_png --bench`, release build.
-"Before" is the code from before the work was split over threads, "after" is the default of
-4 threads. The whole-canvas pass redraws, hashes and writes every tile, as scrolling a full
-view does. The hover rows are the hover from the table above: hashing is timed in the pass
-in which the pointer moved, writing for the tiles that were dirty once the hover had
-settled. Both stay on the calling thread in both versions. Writing to shared memory
-includes creating the objects; the benchmark unlinks them afterwards without reading them.
+These figures are from 2026-12-03, on the same machine, from a release build of
+`render_png --bench`. Each cell gives the time before and the time after, with an arrow
+between them. "Before" is the code from before the work was split over threads, and "after"
+is the default of 4 threads. The whole-canvas pass redraws, hashes and writes every tile,
+as scrolling a full view does. The hover table uses the hover from the table above. Its
+hashing is timed in the pass in which the pointer moved, and its writing is timed for the
+tiles that were dirty once the hover had settled. Both stay on the calling thread in both
+versions. Writing to shared memory includes creating the objects, and the benchmark
+unlinks them afterwards without reading them.
 
 Each figure is the median of 28 to 30 runs of the benchmark, and each run gives the median
 of 20 passes. The runs of the two versions were interleaved. Other builds were running at
@@ -451,8 +460,9 @@ writing the 1280×798 canvas to shared memory: 2.55 ms instead of 1.68 ms. That 
 where the tile buffer happens to lie in memory, not on the threads. The kernel copies each
 tile into page-aligned memory, and the same pass took about 2.5 ms from a buffer that
 started 16 bytes before a page boundary and about 1.6 ms from one at another offset. The
-old code kept one buffer for the life of the process and was exposed in the same way; in
-these runs its buffer happened to lie well. In a trial, a page-aligned buffer took 1.57 ms.
+old code kept one buffer for the life of the process, so its speed depended on the offset
+in the same way. In these runs its buffer happened to lie at a fast offset. In a trial, a
+page-aligned buffer took 1.57 ms.
 
 ## Limitations
 
@@ -461,10 +471,10 @@ these runs its buffer happened to lie well. In a trial, a page-aligned buffer to
   terminal without the protocol the app exits with
   `etui: terminal does not support the kitty graphics protocol`.
 - **No tmux or other multiplexers.** They do not pass kitty graphics through.
-- **Closures and `App` only.** An `eframe::App` cannot be run as it is. There is one
-  viewport, and no IME support.
-- **Text is pixels.** It is drawn in egui's fonts, not the terminal's, and the terminal's
-  own text selection does not see it.
+- **Closures and `App` only.** etui-kitty cannot run an `eframe::App` as it is. There is
+  one viewport, and no IME support.
+- **Text is pixels.** etui-kitty draws it in egui's fonts, not the terminal's, so the
+  terminal's own text selection cannot select it.
 - **Fonts.** egui's default fonts have no CJK glyphs, so CJK text shows as boxes unless the
   app installs a font. Emoji need egui's `monochrome_emoji_fonts` feature, because there is
   no platform font provider.
@@ -472,25 +482,27 @@ these runs its buffer happened to lie well. In a trial, a page-aligned buffer to
   the window, dragging a large window and resizing redraw, hash and send every tile. At 4K
   that is about 5.5 ms to rasterise on one thread, then about 1.7 ms to hash and 6 ms to
   write the tiles to shared memory on 4 threads (3.4 ms for `direct`).
-- **Clipping a wide mesh changes a few pixels.** A mesh more than 4096 px across is drawn
-  in clipped pieces, and a partial and a full redraw can clip different meshes because
-  egui batches shapes differently. In the tests, text and anti-aliased geometry differed
-  by at most 2 of 255 per channel. One pixel of a long thin line has been seen off by 4 of
-  255, and a hard diagonal edge (no feathering) can move by a whole pixel in places.
-- **`direct` is heavy.** It writes about 50 times the bytes of `shm`. Scrolling and window
-  drags reach 25–40 KB per frame, which is fine locally and slow over a thin SSH link.
+- **Clipping a wide mesh changes a few pixels.** The renderer draws a mesh more than
+  4096 px across in clipped pieces, and a partial and a full redraw can clip different
+  meshes because egui batches shapes differently. In the tests, text and anti-aliased
+  geometry differed by at most 2 of 255 per channel. One pixel of a long thin line has
+  been seen off by 4 of 255, and a hard diagonal edge (no feathering) can move by a whole
+  pixel in places.
+- **`direct` writes about 50 times the bytes of `shm`.** Scrolling and window drags reach
+  25–40 KB per frame, which is fine locally and slow over a low-bandwidth SSH link.
 - **Size caps.** Cells are capped at 128 px and the canvas at 8192 px per side. A larger
   terminal uses fewer columns or rows.
 - **SIGKILL** cannot be caught, so it leaves the terminal in raw mode on the alternate
   screen. Run `reset`.
 - **A terminal that has stopped reading** (a stopped kitty, a stalled SSH link) gets a
-  best-effort restore: termios is restored, the escape sequences are not sent, and the
-  terminal shows the last frame until `reset`.
-- **Unterminated paste.** A bracketed paste with no end marker after 2 s is given up and its
-  bytes are read as ordinary input. A very large paste over a slow link can hit this.
-- **Legacy keyboard mode** (`ETUI_KBD=legacy`): some Alt chords are read as the start of an
-  escape sequence and swallow the following text, and Ctrl+- and Ctrl+= arrive as plain
-  characters.
+  partial restore. etui-core restores termios but cannot send the escape sequences, and
+  the terminal shows the last frame until `reset`.
+- **Unterminated paste.** The parser gives up on a bracketed paste that has no end marker
+  after 2 s and reads its bytes as ordinary input. A large paste over a slow link can hit
+  this.
+- **Legacy keyboard mode.** With `ETUI_KBD=legacy`, the parser reads some Alt chords as the
+  start of an escape sequence and drops the text that follows. Ctrl+- and Ctrl+= arrive as
+  plain characters.
 - **Fast double clicks.** egui collapses clicks less than about 25 ms apart.
 
 ## Testing
@@ -539,10 +551,10 @@ X display `:101`; set `KX_DISPLAY` to change it.
 |---|---|
 | `kitty-xvfb.sh` | Starts Xvfb and kitty, then takes screenshots and sends clicks, drags, keys and text. Run it with no arguments for the command list. |
 | `scenario-demo.sh` | Runs the `demo` example through a full interaction (buttons, a slider, text, paste, scrolling, a combo box, dragging a window, quit). It compares screenshots with the headless render and checks the log. |
-| `teardown-matrix.sh` | Leaves the demo in every way (Quit, Ctrl+Q, Ctrl+C, a panic, SIGTERM, two signals at once, a panic in the middle of a frame) and checks that the terminal is fully restored each time, using the `etui-probe` example. |
+| `teardown-matrix.sh` | Leaves the demo in every way (Quit, Ctrl+Q, Ctrl+C, a panic, SIGTERM, two signals at once, a panic in the middle of a frame) and checks with the `etui-probe` example that the terminal is restored each time. |
 | `imgdiff.sh` | Counts the pixels that differ between two images. |
 
 The scripts write their logs and screenshots to `KX_OUT` (default `target/kx`), and
-`scenario-demo.sh` deletes that directory at the start of every run. Keep the path short: the
-kitty control socket is created inside it, and a unix socket path is limited to about 100
-bytes.
+`scenario-demo.sh` deletes that directory at the start of every run. Keep the path short,
+because the kitty control socket is created inside it and a unix socket path is limited to
+about 100 bytes.

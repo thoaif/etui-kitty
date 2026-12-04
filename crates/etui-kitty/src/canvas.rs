@@ -14,12 +14,12 @@ use crate::damage::{DirtySet, PxRect, TileGrid};
 use crate::raster::{Raster, edge_margin_px, has_loose_bounds, ms};
 use crate::underlay::UnderlayPixels;
 
-/// With more separate regions than this, one pass redraws their bounding box instead:
-/// each region costs a walk over all shapes.
+/// With more separate regions than this, one pass redraws their bounding box instead,
+/// because each region costs a walk over all shapes.
 const MAX_REGIONS: usize = 16;
 
 /// Everything the pixels depend on. A difference in `shapes` redraws the tiles around
-/// it; a difference in anything else redraws the whole canvas.
+/// it, and a difference in anything else redraws the whole canvas.
 struct Drawn {
     shapes: Vec<ClippedShape>,
     ppp: f32,
@@ -33,9 +33,9 @@ pub struct Canvas {
     pub grid: TileGrid,
     /// Tiles whose pixels changed and have not been sent yet.
     pub dirty: DirtySet,
-    /// What the framebuffer shows; `None` when it shows nothing valid.
+    /// What the framebuffer shows, or `None` when it shows nothing valid.
     drawn: Option<Drawn>,
-    /// Scratch: the tiles this pass redraws.
+    /// Scratch space for the tiles this pass redraws.
     redraw: DirtySet,
     partial: bool,
     /// Threads that hash and write tiles, counting the calling one.
@@ -61,14 +61,14 @@ impl Canvas {
         }
     }
 
-    /// `false`: redraw the whole canvas on every pass that changes anything.
+    /// With `false`, every pass that changes anything redraws the whole canvas.
     pub fn with_partial(mut self, partial: bool) -> Self {
         self.partial = partial;
         self
     }
 
-    /// Hash, and let the renderer write, the tiles on up to `threads` threads (1 by
-    /// default). See `par::chunks`.
+    /// Sets how many threads may hash the tiles, and how many the renderer may write them
+    /// on. The default is 1. See `par::chunks`.
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads;
         self
@@ -103,7 +103,7 @@ impl Canvas {
     /// Draws `out.shapes` over `base` (or the panel colour) and marks the tiles whose
     /// pixels changed as dirty. Consumes the shapes and `out.textures_delta`.
     ///
-    /// A pass that cannot change a pixel is skipped: no raster, no hashing.
+    /// A pass that cannot change a pixel does no raster and no hashing.
     pub fn paint(
         &mut self,
         ctx: &egui::Context,

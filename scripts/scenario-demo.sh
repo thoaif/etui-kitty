@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Scripted end-to-end run of the demo in kitty under Xvfb.
-# Every action is followed by a screenshot and/or an assertion on the etui log.
+# A screenshot, an assertion on the etui log, or both follow every action.
 #
 #   scripts/scenario-demo.sh                       # shm transport, KX_OUT=target/kx
 #   ETUI_TRANSPORT=direct KX_OUT=target/kx-direct scripts/scenario-demo.sh
 #
 # $KX_OUT is deleted and created again at the start of every run.
-# Prints PASS/FAIL per check, per-interaction stats, and exits non-zero on any failure.
+# Prints PASS or FAIL for each check and the stats for each interaction, and exits
+# non-zero on any failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -154,7 +155,7 @@ check "first visible row after scrolling is not Item 1 (clicked: ${picked:-none}
 settle
 "$S" shot 06
 
-# 7. Advanced → Theme combo → Light.
+# 7. Open Advanced, open the Theme combo box and pick Light.
 mark combo
 read -r x y < <(ctr rects.tsv Advanced)
 "$S" click "$x" "$y"
@@ -197,7 +198,7 @@ settle
 mark drag60_end
 "$S" shot 08c
 
-# 9. Hover Reset: tiny damage; then idle.
+# 9. Hover Reset, which may dirty at most 4 tiles per frame, then idle.
 "$S" move 1000 760
 settle 1.5
 mark hover
@@ -229,7 +230,7 @@ check "idle: $((s1 - s0)) passes in 10 s (want 0)" test "$((s1 - s0))" -eq 0
 check "idle: $((c1 - c0)) CPU ticks in 10 s (want <= 2)" test "$((c1 - c0))" -le 2
 "$S" shot 09
 
-# 10. Ctrl+Q quits; the terminal is fully restored.
+# 10. Ctrl+Q quits, and the terminal is restored.
 mark quit
 "$S" key ctrl+q
 for _ in $(seq 30); do

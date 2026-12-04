@@ -6,14 +6,16 @@ use std::time::Duration;
 use crate::driver::Geometry;
 
 pub trait App {
-    /// Once, before the first pass (fonts, styles).
+    /// Called once, before the first pass, to set up fonts and styles.
     fn setup(&mut self, _ctx: &egui::Context) {}
-    /// The terminal geometry: once before the first pass and after every reconfigure.
+    /// Receives the terminal geometry once before the first pass and again after every
+    /// reconfigure.
     fn geometry(&mut self, _geom: &Geometry) {}
-    /// One pass of the interface.
+    /// Builds one pass of the interface.
     fn ui(&mut self, ui: &mut egui::Ui);
-    /// An extra lower bound between passes (e.g. a playback frame rate), on top of
-    /// `RunOptions::max_fps`. Asked after every pass.
+    /// The shortest time the app wants between passes, for example a playback frame
+    /// interval. It applies in addition to `RunOptions::max_fps`, and the driver asks for
+    /// it after every pass.
     fn frame_interval(&self) -> Option<Duration> {
         None
     }
