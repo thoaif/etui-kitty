@@ -431,7 +431,6 @@ fn event_kind(t: u32) -> KeyKind {
     }
 }
 
-/// Maps a legacy C0 control byte to a key.
 fn control_key(b: u8) -> Option<(KeyCode, Mods)> {
     let ctrl = Mods(Mods::CTRL);
     Some(match b {

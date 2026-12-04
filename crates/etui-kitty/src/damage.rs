@@ -90,7 +90,6 @@ impl DirtySet {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
-    /// Returns the dirty indices in order and clears the set.
     pub fn take(&mut self) -> Vec<usize> {
         let v = self.iter().collect();
         self.clear();
@@ -169,7 +168,6 @@ impl TileGrid {
         (t.elapsed().as_secs_f64() * 1e3, changed)
     }
 
-    /// Marks every tile that `r` touches.
     pub fn mark_px(&self, r: PxRect, set: &mut DirtySet) {
         if r.x0 >= r.x1 || r.y0 >= r.y1 || self.tiles.is_empty() {
             return;

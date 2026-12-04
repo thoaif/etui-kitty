@@ -58,7 +58,6 @@ impl Platform {
         }
     }
 
-    /// The last text the app copied, if any.
     pub fn clipboard(&self) -> Option<&str> {
         self.last_copy.as_deref()
     }
@@ -69,7 +68,7 @@ impl Platform {
         self.copies
     }
 
-    /// Restores the default pointer if we ever changed it.
+    /// Restores the default pointer.
     pub fn reset_bytes(&self) -> Vec<u8> {
         if self.osc22 {
             b"\x1b]22;\x1b\\".to_vec()
@@ -78,7 +77,6 @@ impl Platform {
         }
     }
 
-    /// True when the ROOT viewport asked to close and did not cancel that.
     pub fn wants_close(vo: &OrderedViewportIdMap<egui::ViewportOutput>) -> bool {
         vo.get(&ViewportId::ROOT).is_some_and(|v| {
             v.commands.contains(&ViewportCommand::Close)

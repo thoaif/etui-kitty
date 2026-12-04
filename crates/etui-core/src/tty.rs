@@ -67,7 +67,6 @@ impl<T> Gate<T> {
         *lock(&self.state) = GateState::Armed(t);
     }
 
-    /// Edits the payload if it is still armed.
     pub fn with_armed(&self, f: impl FnOnce(&mut T)) {
         if let GateState::Armed(t) = &mut *lock(&self.state) {
             f(t);
@@ -222,11 +221,6 @@ pub fn on_emergency(f: impl Fn(Caught) + Send + 'static) {
 /// Restores the terminal if a session is active. The restore runs once. A caller that
 /// arrives while another thread is restoring blocks until that restore is complete, and a
 /// later call does nothing.
-///
-/// The restore bytes and a DA1 fence go out first. Once the reply to the fence is back,
-/// the terminal has consumed every earlier image command, so no shm object is unlinked
-/// before it was read and no late error reply is echoed onto the user's shell. Only then
-/// does the restore put termios back, run the cleanups and return fds 1 and 2.
 pub fn emergency_restore() {
     let Some(em) = EMERGENCY.begin(RESTORE_WAIT) else {
         return;
@@ -279,7 +273,6 @@ fn timespec(d: Duration) -> Timespec {
     }
 }
 
-/// Writes `bytes`, waiting for POLLOUT on EAGAIN, but never past `deadline`.
 fn write_with_deadline(fd: &OwnedFd, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
     while !bytes.is_empty() {
         match rustix::io::write(fd, bytes) {

@@ -19,7 +19,6 @@ pub enum Transport {
 }
 
 impl Transport {
-    /// Reads `ETUI_TRANSPORT=shm|direct`.
     pub fn from_env() -> Option<Self> {
         match std::env::var("ETUI_TRANSPORT").ok()?.as_str() {
             "shm" => Some(Self::Shm),
@@ -85,7 +84,6 @@ impl Shm {
             let _ = rustix::shm::unlink(name.as_str());
             return Err(closed());
         }
-        // Use write(2), not mmap, so that a full /dev/shm gives ENOSPC instead of SIGBUS.
         if let Err(e) = etui_core::tty::write_all_fd(&fd, px) {
             let _ = rustix::shm::unlink(name.as_str());
             return Err(e);

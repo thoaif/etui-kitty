@@ -36,8 +36,6 @@ impl Default for Raster {
 impl Raster {
     pub fn new() -> Self {
         Self {
-            // The primitive cache is slower for egui's few large primitives, and its
-            // tile re-compositing can leave stale pixels when windows reorder.
             sw: EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(false),
             fb: Vec::new(),
             w: 0,

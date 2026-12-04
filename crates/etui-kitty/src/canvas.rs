@@ -89,7 +89,6 @@ impl Canvas {
         self.drawn = None;
     }
 
-    /// How many tiles a canvas for `geom` has.
     pub fn tile_count(geom: &Geometry, tile_px: u32) -> usize {
         TileGrid::new(geom, tile_px).tiles.len()
     }
