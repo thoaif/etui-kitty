@@ -1,5 +1,6 @@
-//! Headless render of the demo through the same `Canvas` as the terminal path:
-//! PNG, accesskit widget rectangles, scripted clicks, and a raster benchmark.
+//! Renders the demo without a terminal, through the same `Canvas` as the terminal path.
+//! It can write a PNG and the accesskit widget rectangles, script clicks, and run a
+//! benchmark.
 //!
 //! `render_png [--size WxH] [--ppp P] [--frames N] [--click LABEL|role=ROLE]… [--out F.png]
 //!             [--rects F.tsv] [--bench] [--full]`
@@ -69,7 +70,8 @@ fn parse_args() -> Args {
     a
 }
 
-/// Cell size used for a headless canvas: kitty's 10×19 at ppp 19/17, else ~17·ppp tall.
+/// The cell size used for a headless canvas: kitty's 10×19 at ppp 19/17, otherwise about
+/// 17·ppp tall.
 fn geometry(w: u32, h: u32, ppp: f32) -> Geometry {
     let (cw, ch) = if (ppp - 19.0 / 17.0).abs() < 0.01 {
         (10, 19)
@@ -211,7 +213,7 @@ impl Headless {
         self.step(Vec::new());
     }
 
-    /// zlib-1 and raw bytes for the tiles `dirty`.
+    /// The raw size and the zlib level 1 size, in bytes, of the tiles `dirty`.
     fn dirty_bytes(&self, dirty: &[usize]) -> (usize, usize) {
         let mut scratch = Vec::new();
         let (mut z, mut raw) = (0, 0);
@@ -332,9 +334,10 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 /// Two tables with one row per canvas size. The first is the cost of a pass in which the
 /// pointer moves onto a button or off it, which changes one or two tiles. The second
-/// times the per-tile work, as `median (min–max)` of 20 passes, for a pass that redraws,
-/// hashes and sends every tile (as scrolling a full view does) and for the hover: hashing
-/// in the pass the pointer moved, writing for the tiles dirty once the hover settled.
+/// times the per-tile work, as `median (min–max)` of 20 passes. It covers a pass that
+/// redraws, hashes and sends every tile, as scrolling a full view does, and the hover.
+/// For the hover, hashing is timed in the pass in which the pointer moved, and writing
+/// is timed for the tiles that were dirty once the hover had settled.
 fn bench(partial: bool) {
     let threads = par::threads();
     let mut per_tile = Vec::new();

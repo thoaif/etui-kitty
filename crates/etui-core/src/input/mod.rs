@@ -1,4 +1,5 @@
-//! Terminal input: byte parser (`parser`) and egui translation (`translate`).
+//! Terminal input: the byte parser (`parser`) and the translation to egui events
+//! (`translate`).
 
 pub mod keys;
 pub mod parser;
@@ -10,7 +11,8 @@ pub use translate::Translator;
 #[derive(Clone, Debug, PartialEq)]
 pub enum TermEvent {
     Key(KeyEvent),
-    /// Printable text from the legacy (non-CSI-u) path, e.g. `kitty @ send-text`.
+    /// Printable text from the legacy (non-CSI-u) path, such as what `kitty @ send-text`
+    /// sends.
     Text(String),
     Mouse(MouseEvent),
     Paste(String),
@@ -83,12 +85,13 @@ pub enum KeyCode {
     PageUp,
     PageDown,
     F(u8),
-    /// A modifier key itself (kitty codes 57441..=57454); only updates modifiers.
+    /// A modifier key itself (kitty codes 57441..=57454). It only updates the modifiers.
     Modifier,
     Unknown(u32),
 }
 
-/// SHIFT 1, ALT 2, CTRL 4, SUPER 8 (kitty's value minus 1, lock bits masked off).
+/// Modifier bits: SHIFT 1, ALT 2, CTRL 4, SUPER 8. This is kitty's value minus 1, with the
+/// lock bits masked off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods(pub u8);
 
@@ -99,7 +102,7 @@ impl Mods {
     pub const CTRL: u8 = 4;
     pub const SUPER: u8 = 8;
 
-    /// From a kitty/xterm modifier parameter (1 + bits).
+    /// Reads a kitty or xterm modifier parameter, which is 1 plus the bits.
     pub fn from_param(p: u32) -> Mods {
         Mods((p.saturating_sub(1) & 0x0f) as u8)
     }
@@ -143,7 +146,7 @@ pub enum MouseKind {
     Leave,
 }
 
-/// Replies to queries (probe or later).
+/// The terminal's reply to a query that the probe sent, or one sent later.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
     /// `ESC _ G i=<id>[,…];<msg> ESC \`

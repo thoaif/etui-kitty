@@ -1,4 +1,4 @@
-//! Startup capability probe, fenced by DA1.
+//! The capability probe at startup: one batch of queries that ends with a DA1 fence.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -43,7 +43,7 @@ impl Caps {
         }
     }
 
-    /// DECRPM said the mode is set (1) or reset (2), i.e. recognised.
+    /// DECRPM said the mode is set (1) or reset (2), so the terminal recognises it.
     pub fn mode_ok(&self, m: u16) -> bool {
         matches!(self.decrpm.get(&m), Some(1 | 2))
     }
@@ -55,7 +55,8 @@ impl Caps {
     }
 }
 
-/// The probe batch; `extra` (renderer queries) goes after XTVERSION, DA1 is the fence.
+/// The probe batch. `extra` holds the renderer's queries and goes after XTVERSION. The
+/// DA1 at the end is the fence.
 pub fn probe_bytes(extra: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(b"\x1b[>q");
@@ -68,10 +69,10 @@ pub fn probe_bytes(extra: &[u8]) -> Vec<u8> {
     b
 }
 
-/// Absorbs probe replies and decides which DA1 is *our* fence. A DA1 is accepted only when
-/// our own graphics query ids were answered, or when no graphics reply came at all from a
-/// terminal that is not kitty. Anything else is a stale batch (e.g. replies addressed to a
-/// killed earlier instance): everything absorbed so far is discarded.
+/// Absorbs probe replies and decides which DA1 is our own fence. It accepts a DA1 only
+/// when our own graphics query ids were answered, or when no graphics reply came at all
+/// from a terminal that is not kitty. Anything else is a stale batch, for example replies
+/// addressed to a killed earlier instance, and it discards everything absorbed so far.
 #[derive(Debug, Default)]
 pub struct ProbeState {
     pub caps: Caps,
@@ -105,10 +106,10 @@ impl ProbeState {
     }
 }
 
-/// Sends the probe batch in one write and reads replies until our DA1 fence or `timeout`
-/// (or until `abort()` says a quit was requested). Runs before the reader thread exists;
-/// non-reply input is returned for replay. `own_gfx` are the image ids of graphics queries
-/// inside `extra`.
+/// Sends the probe batch in one write and reads replies until our DA1 fence arrives,
+/// `timeout` passes, or `abort()` says a quit was requested. It runs before the reader
+/// thread exists, and returns the input that is not a reply so that the caller can replay
+/// it. `own_gfx` holds the image ids of the graphics queries inside `extra`.
 pub fn probe(
     tty: &mut File,
     parser: &mut Parser,
@@ -202,7 +203,6 @@ mod tests {
 
     #[test]
     fn stale_kitty_da1_without_gfx_is_skipped() {
-        // e.g. leftovers of etui-probe (no graphics queries) in front of our batch.
         let mut st = ProbeState::new(&[7, 8]);
         assert!(!feed(&mut st, b"\x1bP>|kitty(0.47.4)\x1b\\\x1b[?62;52;c"));
         assert!(feed(
@@ -217,7 +217,6 @@ mod tests {
         let mut st = ProbeState::new(&[7, 8]);
         assert!(feed(&mut st, b"\x1b[?2026;2$y\x1b[?64;4c"));
         assert!(st.caps.gfx.is_empty());
-        // Without own ids (etui-probe), any DA1 is the fence.
         let mut st = ProbeState::new(&[]);
         assert!(feed(&mut st, KITTY_BATCH_31_32));
     }
