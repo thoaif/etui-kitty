@@ -24,6 +24,7 @@ mod clip;
 pub mod damage;
 pub mod encode;
 pub mod pacing;
+pub mod par;
 pub mod raster;
 pub mod transport;
 pub mod underlay;
@@ -41,7 +42,7 @@ pub use etui_core::{App, Geometry, RunOptions, ScaleFn};
 use canvas::Canvas;
 use pacing::AckPacer;
 use raster::ms;
-use transport::{Shm, Transport, zlib1};
+use transport::{Shm, Transport};
 use underlay::Underlay;
 
 pub const TILE_TARGET_PX: u32 = 128;
@@ -69,7 +70,6 @@ pub struct KittyRenderer {
     canvas: Canvas,
     transport: Transport,
     shm: Shm,
-    scratch: Vec<u8>,
     /// Sent before the next frame's tiles (e.g. delete-all after a resize).
     prefix: Vec<u8>,
     probe_name: String,
@@ -99,10 +99,10 @@ impl KittyRenderer {
         Self {
             // `ETUI_PARTIAL=0`: redraw the whole canvas on every pass that changes anything.
             canvas: Canvas::new()
-                .with_partial(std::env::var("ETUI_PARTIAL").map_or(true, |v| v != "0")),
+                .with_partial(std::env::var("ETUI_PARTIAL").map_or(true, |v| v != "0"))
+                .with_threads(par::threads()),
             transport: Transport::Direct,
             shm: Shm::new(),
-            scratch: Vec::new(),
             prefix: Vec::new(),
             probe_name: format!("/etui-probe-{}", std::process::id()),
             probe_ids: {
@@ -180,19 +180,19 @@ impl Renderer for KittyRenderer {
             self.pacer.max_in_flight()
         );
         // Runs after the restore fence, i.e. once kitty has read everything it will read.
-        let recent = self.shm.recent();
+        let shm = self.shm.clone();
         etui_core::tty::on_emergency(move |caught| {
+            // From here on no object is created, even by a frame still being encoded on
+            // another thread while a signal or a panic ends the process.
+            let names = shm.close();
             if caught == etui_core::tty::Caught::Stalled {
                 // The terminal may still read the last frames when it resumes: unlinking
                 // their objects now would make it answer EBADF onto the user's shell.
                 // Pacing bounds them to about two frames; kitty unlinks what it reads.
-                let left = transport::count_existing(&recent);
-                eprintln!(
-                    "[kitty] terminal stalled: left {left} unread shm objects for it to read"
-                );
+                eprintln!("[kitty] terminal stalled: left unread shm objects for it to read");
                 return;
             }
-            let n = transport::cleanup_names(&recent);
+            let n = transport::unlink_names(&names);
             eprintln!("[kitty] unlinked {n} unread shm objects");
         });
         Ok(())
@@ -277,38 +277,17 @@ impl Renderer for KittyRenderer {
         buf.append(&mut self.prefix);
         let dirty = self.canvas.dirty.take();
         self.ack_pending = !dirty.is_empty();
-        let mut payload = 0;
-        let mut failed = false;
-        for &i in &dirty {
-            self.canvas
-                .grid
-                .copy_tile(i, self.canvas.raster.bytes(), &mut self.scratch);
-            let tile = &self.canvas.grid.tiles[i];
-            encode::cup(buf, tile.cell_row, tile.cell_col);
-            if self.transport == Transport::Shm {
-                match self.shm.put(&self.scratch) {
-                    Ok(name) => {
-                        encode::tile_shm(buf, tile.id, tile.w, tile.h, &name);
-                        payload += self.scratch.len();
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!("[kitty] shm put failed ({e}); switching to direct");
-                        self.transport = Transport::Direct;
-                        failed = true;
-                    }
-                }
-            }
-            let z = zlib1(&self.scratch);
-            if z.len() < self.scratch.len() {
-                payload += z.len();
-                encode::tile_direct(buf, tile.id, tile.w, tile.h, &z, true);
-            } else {
-                payload += self.scratch.len();
-                encode::tile_direct(buf, tile.id, tile.w, tile.h, &self.scratch, false);
-            }
-        }
+        let shm = (self.transport == Transport::Shm).then_some(&self.shm);
+        let (payload, failed) = transport::write_tiles(
+            buf,
+            &self.canvas.grid,
+            self.canvas.raster.bytes(),
+            &dirty,
+            shm,
+            self.canvas.threads(),
+        );
         if failed {
+            self.transport = Transport::Direct;
             // Tiles already sent over shm before the failure may never be read.
             self.canvas.invalidate();
         }
@@ -551,6 +530,44 @@ mod tests {
         });
         assert_eq!(r.pacer.in_flight(), 0);
         assert!(r.last_error.is_none() && !r.has_damage());
+    }
+
+    #[test]
+    fn shm_failure_in_a_threaded_pass_falls_back_to_direct() {
+        let _lock = transport::tests::shm_lock();
+        let ctx = egui::Context::default();
+        let mut r = KittyRenderer::new();
+        r.transport = Transport::Shm;
+        r.canvas = Canvas::new().with_threads(4);
+        let g = Geometry::from_cells(128, 42, 10, 19, 1.0);
+        r.configure(&g);
+        let mut out = frame(&ctx, &g);
+        r.render(&ctx, &mut out, &g);
+        let n = r.canvas.grid.tiles.len();
+        assert!(n >= par::MIN_PARALLEL);
+        // Another object already has the name that the 30th object of the pass gets.
+        let taken = format!("/etui-{}-{}", std::process::id(), r.shm.written() + 30);
+        let flags = rustix::shm::OFlags::CREATE | rustix::shm::OFlags::EXCL;
+        rustix::shm::open(taken.as_str(), flags, rustix::fs::Mode::RUSR).unwrap();
+        let mut buf = Vec::new();
+        let enc = r.encode(&mut buf);
+        let _ = rustix::shm::unlink(taken.as_str());
+        assert_eq!(enc.tiles, n);
+        // Every tile once and in order, some through shm and the others inline.
+        let s = String::from_utf8(buf).unwrap();
+        let ids: Vec<u32> = s
+            .split("\x1b_Ga=T,")
+            .skip(1)
+            .map(|c| c.split("i=").nth(1).unwrap().split(',').next().unwrap())
+            .map(|id| id.parse().unwrap())
+            .collect();
+        assert_eq!(ids, (1..=n as u32).collect::<Vec<_>>());
+        assert!(s.contains("a=T,t=s,") && s.contains("a=T,t=d,"));
+        assert_eq!(r.transport, Transport::Direct);
+        assert_eq!(r.canvas.dirty.len(), n, "every tile is sent again");
+        // kitty read none of the objects: the exit cleanup removes them all.
+        r.shm.cleanup();
+        assert_eq!(transport::tests::objects_left(), Vec::<String>::new());
     }
 
     #[test]

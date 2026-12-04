@@ -130,40 +130,35 @@ impl TileGrid {
         }
     }
 
-    /// Re-hashes every tile of `fb` (RGBA bytes), marking changed ones dirty.
-    /// Returns `(hash_ms, changed)`.
-    pub fn update(&mut self, fb: &[u8], dirty: &mut DirtySet) -> (f64, usize) {
-        self.rehash(0..self.tiles.len(), fb, dirty)
-    }
-
-    /// Like `update`, for the tiles in `which` only: the others are known not to have
-    /// changed.
+    /// Re-hashes the tiles in `which` of `fb` (RGBA bytes) on up to `threads` threads, then
+    /// compares them on this one and marks the changed ones dirty. The other tiles are
+    /// known not to have changed. Returns `(hash_ms, changed)`.
     pub fn update_marked(
         &mut self,
         which: &DirtySet,
         fb: &[u8],
         dirty: &mut DirtySet,
-    ) -> (f64, usize) {
-        self.rehash(which.iter(), fb, dirty)
-    }
-
-    fn rehash(
-        &mut self,
-        which: impl Iterator<Item = usize>,
-        fb: &[u8],
-        dirty: &mut DirtySet,
+        threads: usize,
     ) -> (f64, usize) {
         let t = Instant::now();
+        let which: Vec<usize> = which.iter().collect();
+        let (tiles, stride) = (&self.tiles, self.stride);
+        let hashes = crate::par::chunks(&which, threads, |part| {
+            part.iter()
+                .map(|&i| {
+                    let tile = &tiles[i];
+                    let mut st = Xxh3::new();
+                    for y in tile.y..tile.y + tile.h {
+                        let start = (y * stride + tile.x) * 4;
+                        st.update(&fb[start..start + tile.w * 4]);
+                    }
+                    st.digest()
+                })
+                .collect::<Vec<u64>>()
+        });
         let mut changed = 0;
-        let stride = self.stride;
-        for i in which {
+        for (i, h) in which.into_iter().zip(hashes.into_iter().flatten()) {
             let tile = &mut self.tiles[i];
-            let mut st = Xxh3::new();
-            for y in tile.y..tile.y + tile.h {
-                let start = (y * stride + tile.x) * 4;
-                st.update(&fb[start..start + tile.w * 4]);
-            }
-            let h = st.digest();
             if h != tile.hash {
                 tile.hash = h;
                 dirty.mark(i);
@@ -243,7 +238,7 @@ impl TileGrid {
         out
     }
 
-    /// Forget all hashes so the next `update` marks every tile dirty.
+    /// Forget all hashes, so that `update_marked` marks every tile it hashes next dirty.
     pub fn invalidate(&mut self) {
         for t in &mut self.tiles {
             t.hash = 0;
@@ -265,6 +260,14 @@ impl TileGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl TileGrid {
+        fn update(&mut self, fb: &[u8], dirty: &mut DirtySet) -> (f64, usize) {
+            let mut all = DirtySet::new(self.tiles.len());
+            all.mark_all();
+            self.update_marked(&all, fb, dirty, 1)
+        }
+    }
 
     fn geom() -> Geometry {
         Geometry::from_cells(128, 42, 10, 19, 19.0 / 17.0)
@@ -370,11 +373,37 @@ mod tests {
         *fb.last_mut().unwrap() = 1;
         let mut which = DirtySet::new(g.tiles.len());
         which.mark(59);
-        assert_eq!(g.update_marked(&which, &fb, &mut d).1, 1);
+        assert_eq!(g.update_marked(&which, &fb, &mut d, 1).1, 1);
         assert_eq!(d.take(), [59]);
         // The first tile's change is still there to be found.
         assert_eq!(g.update(&fb, &mut d).1, 1);
         assert_eq!(d.take(), [0]);
+    }
+
+    #[test]
+    fn threads_hash_the_same_tiles_as_one() {
+        let (mut one, mut four) = (TileGrid::new(&geom(), 128), TileGrid::new(&geom(), 128));
+        let (mut d1, mut d4) = (DirtySet::new(60), DirtySet::new(60));
+        // Not every tile, so that a chunk is not a plain range of tile indices.
+        let mut which = DirtySet::new(60);
+        (0..60).filter(|i| i % 9 != 1).for_each(|i| which.mark(i));
+        assert!(which.len() >= crate::par::MIN_PARALLEL);
+        let mut pass = |fb: &[u8]| {
+            one.update_marked(&which, fb, &mut d1, 1);
+            four.update_marked(&which, fb, &mut d4, 4);
+            let hashes = |g: &TileGrid| g.tiles.iter().map(|t| t.hash).collect::<Vec<_>>();
+            assert_eq!(hashes(&four), hashes(&one));
+            let marked = d1.take();
+            assert_eq!(d4.take(), marked);
+            marked
+        };
+        let mut fb = vec![30u8; 1280 * 798 * 4];
+        assert_eq!(pass(&fb).len(), 53);
+        // One pixel in tiles 0, 10 (not looked at), 35 and 59.
+        for (x, y) in [(5, 5), (5, 140), (700, 500), (1279, 797)] {
+            fb[(y * 1280 + x) * 4] = 255;
+        }
+        assert_eq!(pass(&fb), [0, 35, 59]);
     }
 
     #[test]
