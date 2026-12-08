@@ -1,6 +1,6 @@
 //! Prints terminal state as `key=value` lines: XTVERSION, kitty keyboard flags, DECRQM for
 //! the modes etui touches, and termios flags as found (before entering raw mode).
-//! Used to check that a session restored everything.
+//! The test scripts run it to check that a session restored everything.
 
 use std::fs::OpenOptions;
 use std::time::Duration;
@@ -18,7 +18,7 @@ fn main() -> std::io::Result<()> {
     let mut raw = orig.clone();
     raw.make_raw();
     tcsetattr(&tty, OptionalActions::Now, &raw)?;
-    // Ignore anything already queued (e.g. a late reply meant for the previous program).
+    // Ignore anything already queued, such as a late reply meant for the previous program.
     tcflush(&tty, QueueSelector::IFlush)?;
     let mut extra: String = MODES.iter().map(|m| format!("\x1b[?{m}$p")).collect();
     // A graphics query with a per-process id: its reply tells our DA1 fence apart from late

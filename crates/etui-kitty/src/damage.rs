@@ -1,4 +1,5 @@
-//! Cell-aligned tiles with per-tile xxh3 hashes; a `DirtySet` that accumulates until encode.
+//! Cell-aligned tiles, each with an xxh3 hash, and a `DirtySet` that accumulates until the
+//! next encode.
 //!
 //! The same grid is the unit of redrawing: a pass marks the tiles its changes can reach,
 //! and only those are rasterised and hashed again.
@@ -10,7 +11,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Clone, Debug)]
 pub struct Tile {
-    /// kitty image id (1-based tile index).
+    /// The kitty image id, which is the tile index plus 1.
     pub id: u32,
     /// Top-left cell (0-based).
     pub cell_col: u32,
@@ -89,7 +90,6 @@ impl DirtySet {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
-    /// Dirty indices in order; clears the set.
     pub fn take(&mut self) -> Vec<usize> {
         let v = self.iter().collect();
         self.clear();
@@ -168,7 +168,6 @@ impl TileGrid {
         (t.elapsed().as_secs_f64() * 1e3, changed)
     }
 
-    /// Marks every tile that `r` touches.
     pub fn mark_px(&self, r: PxRect, set: &mut DirtySet) {
         if r.x0 >= r.x1 || r.y0 >= r.y1 || self.tiles.is_empty() {
             return;
@@ -238,7 +237,8 @@ impl TileGrid {
         out
     }
 
-    /// Forget all hashes, so that `update_marked` marks every tile it hashes next dirty.
+    /// Forgets all hashes, so that `update_marked` marks every tile it hashes next as
+    /// dirty.
     pub fn invalidate(&mut self) {
         for t in &mut self.tiles {
             t.hash = 0;
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(dirty.len(), 1);
         let t = &g.tiles[dirty[0]];
         assert!(t.x <= 700 && 700 < t.x + t.w && t.y <= 500 && 500 < t.y + t.h);
-        // Unchanged frame → nothing.
+        // An unchanged frame changes no tile.
         assert_eq!(g.update(&fb, &mut d).1, 0);
         g.invalidate();
         assert_eq!(g.update(&fb, &mut d).1, 60);

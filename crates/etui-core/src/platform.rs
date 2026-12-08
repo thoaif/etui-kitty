@@ -1,4 +1,5 @@
-//! `PlatformOutput` → terminal control bytes (OSC 52 copy, OSC 22 pointer shape).
+//! Turns egui's `PlatformOutput` into terminal control bytes: an OSC 52 copy and an OSC 22
+//! pointer shape.
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
@@ -10,7 +11,7 @@ pub struct Platform {
     osc22: bool,
     log_events: bool,
     cursor: CursorIcon,
-    /// The last text the app copied (an internal clipboard for Ctrl+V).
+    /// The last text the app copied, kept as an internal clipboard for Ctrl+V.
     last_copy: Option<String>,
     copies: u64,
 }
@@ -57,17 +58,17 @@ impl Platform {
         }
     }
 
-    /// The last text the app copied, if any.
     pub fn clipboard(&self) -> Option<&str> {
         self.last_copy.as_deref()
     }
 
-    /// How many copies so far (to notice a new one cheaply).
+    /// How many copies there have been so far. Comparing counts tells the caller about a
+    /// new copy without comparing the text.
     pub fn copy_count(&self) -> u64 {
         self.copies
     }
 
-    /// Restores the default pointer if we ever changed it.
+    /// Restores the default pointer.
     pub fn reset_bytes(&self) -> Vec<u8> {
         if self.osc22 {
             b"\x1b]22;\x1b\\".to_vec()
@@ -76,7 +77,6 @@ impl Platform {
         }
     }
 
-    /// The ROOT viewport asked to close (and did not cancel it).
     pub fn wants_close(vo: &OrderedViewportIdMap<egui::ViewportOutput>) -> bool {
         vo.get(&ViewportId::ROOT).is_some_and(|v| {
             v.commands.contains(&ViewportCommand::Close)

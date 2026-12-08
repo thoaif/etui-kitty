@@ -1,11 +1,7 @@
 //! Per-tile work split over a few threads: hashing the tiles and writing them out.
 
-/// With fewer tiles than this, `chunks` runs everything on the calling thread. Measured
-/// at 4K with 4 threads, hashing gains from threads from about 16 tiles on, writing tiles
-/// from about 4; below that, starting the threads costs more than they save.
 pub(crate) const MIN_PARALLEL: usize = 16;
 
-/// Threads used when `ETUI_THREADS` is not set.
 const DEFAULT_THREADS: usize = 4;
 
 /// How many threads per-tile work may use, counting the calling thread: `ETUI_THREADS`, or

@@ -9,8 +9,8 @@ real fonts, anti-aliased shapes, windows you can drag, images and custom paintin
 This is egui's own demo app, unmodified, running in a kitty window
 ([full-size still](docs/screenshots/egui-demo.png)). The clip was recorded in real time.
 
-> **Status: early.** It works well in kitty on Linux, which is the only setup it has been
-> tested on. The API will change.
+> **Status: early.** It works in kitty on Linux, which is the only setup it has been tested
+> on. The API will change.
 
 ## Quick start
 
@@ -68,8 +68,8 @@ Things to know:
 
 - **Quitting.** The app runs until it closes its viewport. egui maps Ctrl+Q to that by
   default. Ctrl+C is an ordinary key (egui's copy), not an interrupt.
-- **Printing.** While the app runs, stdout and stderr are redirected so that prints cannot
-  corrupt the screen. Set `ETUI_LOG=file` to keep them.
+- **Printing.** While the app runs, etui-kitty redirects stdout and stderr so that prints
+  cannot corrupt the screen. Set `ETUI_LOG=file` to keep them.
 - **Emoji.** Enable egui's `monochrome_emoji_fonts` feature if your UI uses emoji.
   Without it they show as boxes.
 - **Scale.** The default matches egui's text size to the terminal's line height. Set
@@ -101,12 +101,13 @@ Each time egui has something new to show, etui-kitty:
    place.
 
 With kitty on the same machine, pixels go through shared memory and only a short escape
-sequence goes through the terminal: hovering a button writes about 100 bytes. Over SSH the
-pixels are compressed and sent inline, which works but uses far more bandwidth. An idle app
-uses no CPU.
+sequence goes through the terminal. Hovering a button writes about 100 bytes. Over SSH,
+etui-kitty compresses the pixels and sends them inline, which writes about 50 times as many
+bytes. An idle app uses no CPU.
 
-Keyboard and mouse come from the kitty keyboard protocol and pixel-precise mouse reports.
-The terminal is restored on exit, on a panic and on SIGTERM, SIGINT and SIGHUP.
+Keyboard and mouse input come from the kitty keyboard protocol and pixel-precise mouse
+reports. etui-kitty restores the terminal on exit, on a panic and on SIGTERM, SIGINT and
+SIGHUP.
 
 [docs/architecture.md](docs/architecture.md) has the details, measurements and the test
 setup.
@@ -117,8 +118,9 @@ setup.
   untested.
 - It does not work inside tmux or other multiplexers.
 - It runs closures and `etui_kitty::App`, not `eframe::App`.
-- Text is pixels drawn in egui's fonts. The terminal's own text selection does not see it.
-- egui is pinned to 0.37. The CPU rasteriser,
+- Text is pixels drawn in egui's fonts, so the terminal's own text selection cannot select
+  it.
+- It needs egui 0.37. The CPU rasteriser,
   [`hdrshot-egui-backend`](https://crates.io/crates/hdrshot-egui-backend), supports that
   version only.
 
@@ -130,7 +132,7 @@ The [full list](docs/architecture.md#limitations) is in the architecture notes.
 |---|---|
 | `crates/etui-core` | Terminal session, input parser, egui event translation, frame loop. Nothing specific to kitty graphics. |
 | `crates/etui-kitty` | The kitty renderer and the `run` entry points. |
-| `scripts/` | A test harness that drives a real kitty under Xvfb. |
+| `scripts/` | Test scripts that drive a real kitty under Xvfb. |
 | `docs/architecture.md` | How it works. |
 
 ## Development

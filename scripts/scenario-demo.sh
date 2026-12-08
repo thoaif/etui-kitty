@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Scripted end-to-end run of the demo in kitty under Xvfb.
-# Every action is followed by a screenshot and/or an assertion on the etui log.
+# A screenshot, an assertion on the etui log, or both follow every action.
 #
 #   scripts/scenario-demo.sh                       # shm transport, KX_OUT=target/kx
 #   ETUI_TRANSPORT=direct KX_OUT=target/kx-direct scripts/scenario-demo.sh
 #
 # $KX_OUT is deleted and created again at the start of every run.
-# Prints PASS/FAIL per check, per-interaction stats, and exits non-zero on any failure.
+# Prints PASS or FAIL for each check and the stats for each interaction, and exits
+# non-zero on any failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -54,7 +55,6 @@ settle() { sleep "${1:-0.8}"; }
 cleanup() { "$S" stop >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-# 1. Build, headless reference rects for each UI state, start the demo.
 cargo build --release -p etui-kitty --examples -p etui-core --example etui-probe 2>&1 | tail -1
 $RP --rects "$OUT/rects.tsv" --out "$OUT/ref.png" 2>>"$OUT/render_png.log"
 $RP --click Advanced --rects "$OUT/rects_adv.tsv" 2>>"$OUT/render_png.log"
@@ -73,7 +73,6 @@ mark start
 check "first frame matches headless render (<1% px differ: $(scripts/imgdiff.sh "$OUT/00.png" "$OUT/ref.png"))" \
   test "$(scripts/imgdiff.sh "$OUT/00.png" "$OUT/ref.png")" -lt 10214
 
-# 2. Counter: + twice, - once, Reset.
 mark plus
 read -r x y < <(ctr rects.tsv +)
 "$S" click "$x" "$y"
@@ -92,7 +91,6 @@ expect_log 'Clicked\(WidgetInfo \{ role: Button, label: "Reset" \}\)' 1
 settle
 "$S" shot 01c
 
-# 3. Checkbox and radio.
 mark checkbox
 read -r x y < <(ctr rects.tsv Enabled)
 "$S" click "$x" "$y"
@@ -103,7 +101,7 @@ expect_log 'role: RadioButton, label: "Large"'
 settle
 "$S" shot 02
 
-# 4. Slider drag: knob is at 50% of the slider rect.
+# The slider's knob is at 50% of its rect.
 mark slider
 read -r x0 y0 x1 y1 < <(awk -F'\t' '$1 == "Slider" { print $3, $4, $5, $6; exit }' "$OUT/rects.tsv")
 kx=$(((x0 + x1) / 2))
@@ -113,7 +111,6 @@ expect_log 'ValueChanged.*role: Slider.*value: (5[1-9]|[6-9][0-9]|100)'
 settle
 "$S" shot 03
 
-# 5. Text input: type, bracketed paste, Backspace, arrows.
 mark typing
 read -r x y < <(ctr rects.tsv role=TextInput)
 "$S" click "$x" "$y"
@@ -133,7 +130,6 @@ expect_log 'role: TextInput, text_value: "kitty_ paste"'
 settle
 "$S" shot 04b
 
-# 6. Scroll the list, click the first visible row.
 read -r x y < <(ctr rects.tsv "Item 4")
 "$S" move "$x" "$y"
 settle
@@ -154,7 +150,6 @@ check "first visible row after scrolling is not Item 1 (clicked: ${picked:-none}
 settle
 "$S" shot 06
 
-# 7. Advanced → Theme combo → Light.
 mark combo
 read -r x y < <(ctr rects.tsv Advanced)
 "$S" click "$x" "$y"
@@ -170,7 +165,6 @@ expect_log 'label: "Light"'
 settle
 "$S" shot 07
 
-# 8. About window: open, then drag by its title bar.
 mark about
 read -r x y < <(ctr rects_about.tsv "About…")
 "$S" click "$x" "$y"
@@ -190,14 +184,13 @@ check "About title moved away from its old position ($d px changed)" test "$d" -
 d=$(scripts/imgdiff.sh "$OUT/08a.png" "$OUT/08b.png" "120x30+$((tx + 340))+$((ty + 235))")
 check "About title arrived at the new position ($d px changed)" test "$d" -gt 100
 
-# 8b. A long drag (60 moves, 16 ms apart) back towards the left, to measure frame rate.
+# A long drag (60 moves, 16 ms apart) back towards the left, to measure frame rate.
 mark drag60
 "$S" drag $((tx + 400)) $((ty + 250)) $((tx + 100)) $((ty + 200)) 60 0.016
 settle
 mark drag60_end
 "$S" shot 08c
 
-# 9. Hover Reset: tiny damage; then idle.
 "$S" move 1000 760
 settle 1.5
 mark hover
@@ -229,7 +222,6 @@ check "idle: $((s1 - s0)) passes in 10 s (want 0)" test "$((s1 - s0))" -eq 0
 check "idle: $((c1 - c0)) CPU ticks in 10 s (want <= 2)" test "$((c1 - c0))" -le 2
 "$S" shot 09
 
-# 10. Ctrl+Q quits; the terminal is fully restored.
 mark quit
 "$S" key ctrl+q
 for _ in $(seq 30); do

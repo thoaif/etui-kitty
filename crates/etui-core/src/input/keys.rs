@@ -1,8 +1,7 @@
-//! Key-code tables: terminal encodings → `KeyCode` → `egui::Key`.
+//! Key-code tables that map terminal encodings to `KeyCode`, and `KeyCode` to `egui::Key`.
 
 use super::KeyCode;
 
-/// kitty CSI-u key number → `KeyCode`.
 pub fn from_kitty_code(code: u32) -> KeyCode {
     match code {
         13 => KeyCode::Enter,
@@ -38,7 +37,7 @@ pub fn from_kitty_code(code: u32) -> KeyCode {
     }
 }
 
-/// `CSI <n> ~` number → `KeyCode`.
+/// Maps the number of a `CSI <n> ~` sequence to a `KeyCode`.
 pub fn from_tilde(n: u32) -> Option<KeyCode> {
     Some(match n {
         2 => KeyCode::Insert,
@@ -54,7 +53,7 @@ pub fn from_tilde(n: u32) -> Option<KeyCode> {
     })
 }
 
-/// `CSI [1;mods] <final>` / `SS3 <final>` letter → `KeyCode`.
+/// Maps the final letter of `CSI [1;mods] <final>` or `SS3 <final>` to a `KeyCode`.
 pub fn from_letter(f: u8) -> Option<KeyCode> {
     Some(match f {
         b'A' => KeyCode::Up,
@@ -71,8 +70,8 @@ pub fn from_letter(f: u8) -> Option<KeyCode> {
     })
 }
 
-/// The unshifted key of a character typed with Shift on a US layout (`'?'` → `'/'`,
-/// `'P'` → `'p'`); `None` for characters typed without Shift.
+/// The unshifted key of a character typed with Shift on a US layout: `'?'` gives `'/'`
+/// and `'P'` gives `'p'`. Returns `None` for characters typed without Shift.
 pub fn unshift_us(c: char) -> Option<char> {
     Some(match c {
         'A'..='Z' => c.to_ascii_lowercase(),
