@@ -38,6 +38,8 @@ pub struct Canvas {
     /// Scratch: the tiles this pass redraws.
     redraw: DirtySet,
     partial: bool,
+    /// Threads that hash and write tiles, counting the calling one.
+    threads: usize,
 }
 
 impl Default for Canvas {
@@ -55,6 +57,7 @@ impl Canvas {
             drawn: None,
             redraw: DirtySet::default(),
             partial: true,
+            threads: 1,
         }
     }
 
@@ -62,6 +65,17 @@ impl Canvas {
     pub fn with_partial(mut self, partial: bool) -> Self {
         self.partial = partial;
         self
+    }
+
+    /// Hash, and let the renderer write, the tiles on up to `threads` threads (1 by
+    /// default). See `par::chunks`.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 
     /// A new, blank framebuffer for `geom`. Nothing is dirty until the next `paint`,
@@ -155,9 +169,12 @@ impl Canvas {
             base,
             &regions,
         );
-        let (hash_ms, changed) =
-            self.grid
-                .update_marked(&self.redraw, self.raster.bytes(), &mut self.dirty);
+        let (hash_ms, changed) = self.grid.update_marked(
+            &self.redraw,
+            self.raster.bytes(),
+            &mut self.dirty,
+            self.threads,
+        );
         self.drawn = Some(now);
         stats.tess_ms = t.tess_ms;
         stats.copy_ms = t.copy_ms;

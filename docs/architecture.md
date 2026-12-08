@@ -183,6 +183,19 @@ framebuffer with the panel colour (or the underlay, below) and draws egui's tess
 shapes over it. The result is opaque premultiplied RGBA, which is what kitty's `f=32`
 expects.
 
+After tessellation, meshes with a non-finite span or spanning more than 4096 px are
+clipped to canvas-aligned rectangles. Each rectangle is at most 4092 px per side,
+leaving room for a one-pixel margin and rounding while keeping the rasteriser at full
+subpixel precision. Clipping interpolates vertex colours and texture coordinates.
+When both redraws clip a mesh, they use the same rectangle boundaries and apply their
+own pixel clips.
+
+A clipped mesh is not drawn exactly like the unclipped one. In the clipping test, text and
+anti-aliased geometry differed by at most 2 of 255 per channel, but one pixel of a long
+thin anti-aliased line has been seen off by 4 of 255. Where clipping adds vertices to a
+hard diagonal edge, the rasteriser quantises them independently, which can move the edge
+by a whole pixel in places.
+
 [`hdrshot-egui-backend`]: https://crates.io/crates/hdrshot-egui-backend
 
 ### Partial redraw
@@ -223,9 +236,12 @@ shape it sees:
 
 A partial redraw can differ from a full one by rounding. The rasteriser interpolates
 colours and texture coordinates in steps from where it starts on a triangle, and the edge
-of a redrawn rectangle moves that start. The difference is at most 2 of 255 in a channel,
-on a few pixels along long anti-aliased edges. In the tests it made partial redraws send
-0 to 3% more tiles than full redraws.
+of a redrawn rectangle moves that start. In the tests, the difference was at most 2 of
+255 per channel along long anti-aliased edges, and partial redraws sent 0 to 3% more tiles
+than full redraws. egui can batch fewer shapes in a partial redraw, so a mesh may be
+clipped in only one of the redraws, with the differences described under
+[Rasterising](#rasterising): 4 of 255 seen on one pixel of a long thin line, and a whole
+pixel in places along a hard diagonal edge.
 
 `ETUI_PARTIAL=0` turns partial redraw off: every pass that changes something redraws the
 whole canvas.
@@ -233,10 +249,11 @@ whole canvas.
 ### Tiles and damage
 
 The canvas is cut into tiles of about 128 px, aligned to character cells. After a raster,
-each redrawn tile is hashed with xxh3 and compared with its last hash. Tiles that changed
-are marked dirty, and the set keeps growing until the next encode. A tile can be redrawn
-and come out the same, because tiles are marked by the bounds of what changed; the hash
-keeps it from being sent.
+each redrawn tile is hashed with xxh3 and compared with its last hash. With 16 or more
+redrawn tiles the hashing runs on several threads (see [Threads](#threads)); the
+comparison always runs on the calling thread. Tiles that changed are marked dirty, and the
+set keeps growing until the next encode. A tile can be redrawn and come out the same,
+because tiles are marked by the bounds of what changed; the hash keeps it from being sent.
 
 Each tile is its own kitty image with a fixed id. To update a tile, the renderer moves the
 cursor to the tile's cell and sends the image again with the same image and placement ids;
@@ -260,9 +277,48 @@ Nothing is sent until the next raster, so the blank framebuffer never reaches th
 | `shm` (`t=s`) | Each tile is written to a new POSIX shared memory object named `/etui-<pid>-<seq>`. The escape sequence carries only the name. kitty unlinks each object after reading it. | kitty on the same machine. |
 | `direct` (`t=d`) | The tile is compressed with zlib level 1 when that makes it smaller, base64-encoded, and sent inline in chunks of 4096 bytes. | Anything else, for example over SSH. |
 
-The probe tries both and prefers `shm`. `ETUI_TRANSPORT=shm|direct` overrides the choice. If
-writing a shared memory object fails, the renderer switches to `direct` and resends every
-tile. Objects kitty never read are unlinked at exit, after the restore fence.
+The probe tries both and prefers `shm`. `ETUI_TRANSPORT=shm|direct` overrides the choice.
+
+`<seq>` counts up across the whole process, so two renderers in one process never pick the
+same name. Each name is recorded before its object is created. The exit cleanup runs after
+the restore fence and closes the list of names, so that no object is created after it.
+It then unlinks every object kitty never read, including one that is still being written.
+If the terminal did not answer the fence (it has stalled), the cleanup leaves the unread
+objects instead, for kitty to read if it resumes. An object created just as the cleanup
+ran is unlinked by the thread that created it, which checks the list once more right after
+creating it. A second signal, or a panic on a thread other than the main one, ends the
+process right after the cleanup. A thread that is cut off then, between creating its
+object and unlinking it, leaves that object behind: at most one object per thread.
+
+If creating or writing a shared memory object fails, a half-written object is unlinked and
+the tile is sent `direct` in the same frame, and so is every tile started after it. The
+renderer then stays on `direct` and sends every tile again in the next frame, because kitty
+may never read the objects that frame did write.
+
+### Threads
+
+Hashing the redrawn tiles and writing out the dirty ones are the two jobs whose cost grows
+with the number of tiles. Writing a tile means copying it out of the framebuffer and then
+writing its shared memory object, or compressing and base64-encoding it for `direct`. Both
+jobs go through `par::chunks`, which cuts the list of tiles into one contiguous chunk per
+thread, runs the first chunk on the calling thread and the others on scoped threads started
+for that pass, and returns the results in tile order. The hashes are then compared, and the
+escape sequences appended to the frame, on the calling thread, so a frame holds the same
+bytes in the same order as with one thread (apart from the shared memory names).
+
+A job is split only when it has 16 tiles or more: hashing counts the tiles the pass
+redrew, writing counts the dirty tiles of the frame. A small change stays on the calling
+thread; the hover in the measurements redraws and sends one or two tiles. A change over a
+wider area can reach 16 tiles, a hover over a wide widget for example, and with
+`ETUI_PARTIAL=0` every pass that changes something redraws and hashes the whole canvas.
+
+The number of threads, counting the calling one, is `ETUI_THREADS`, or 4 when it is unset,
+0 or not a number, and never more than the number of CPUs. `ETUI_THREADS=1` keeps all the
+work on the calling thread. The renderer reads it once, when it is created.
+
+The threshold comes from a measurement at 4K with 4 threads: hashing broke even at about
+16 tiles and writing at about 4. At 16 tiles, hashing and writing to shared memory together
+took 0.27 ms instead of 0.48 ms on one thread.
 
 ### Backpressure
 
@@ -306,6 +362,7 @@ which can be built with `RunOptions::from_env()` or by hand.
 | `ETUI_MAX_FPS=60` | Cap on passes per second. |
 | `ETUI_ACK=0`, `ETUI_ACK_MAX=2` | Turn pacing off, or change how many frames may be unanswered. |
 | `ETUI_PARTIAL=0` | Redraw the whole canvas on every pass that changes something. |
+| `ETUI_THREADS=4` | Threads that hash and write tiles, counting the calling one, at most one per CPU. Unset, `0` or not a number: 4. `1`: no extra threads. |
 
 ## Measurements
 
@@ -353,7 +410,49 @@ A pass that changes the whole canvas still costs the whole canvas, and at 4K mos
 is not the raster. Writing all 496 tiles to shared memory took 16–21 ms: 3.5–4 ms to copy
 them out of the framebuffer and 13–17 ms in `write(2)`, where the kernel allocates the
 pages of each new object. In a trial, writing them from four threads took about 6 ms and
-from eight about 4 ms. The renderer writes them on one thread.
+from eight about 4 ms. The renderer wrote them on one thread at that point; the next
+section measures writing them on several.
+
+### Hashing and writing on several threads
+
+Measured on 2026-12-03 on the same machine with `render_png --bench`, release build.
+"Before" is the code from before the work was split over threads, "after" is the default of
+4 threads. The whole-canvas pass redraws, hashes and writes every tile, as scrolling a full
+view does. The hover rows are the hover from the table above: hashing is timed in the pass
+in which the pointer moved, writing for the tiles that were dirty once the hover had
+settled. Both stay on the calling thread in both versions. Writing to shared memory
+includes creating the objects; the benchmark unlinks them afterwards without reading them.
+
+Each figure is the median of 28 to 30 runs of the benchmark, and each run gives the median
+of 20 passes. The runs of the two versions were interleaved. Other builds were running at
+times (load average 0.5 to 3), and the slowest single runs took up to 4.4 times the median.
+
+A pass that redraws the whole canvas:
+
+| Canvas | Tiles | Raster (unchanged) | Hashing | Writing, `shm` | Writing, `direct` |
+|---|---|---|---|---|---|
+| 1280×798 | 60 | 0.51 ms | 0.22 → 0.17 ms | 1.68 → 0.80 ms | 1.25 → 0.57 ms |
+| 1917×1071 | 128 | 0.87 ms | 0.50 → 0.26 ms | 3.89 → 1.55 ms | 2.61 → 1.08 ms |
+| 3834×2142 | 496 | 5.5 ms | 3.76 → 1.72 ms | 17.4 → 5.76 ms | 10.7 → 3.36 ms |
+
+The hover pass:
+
+| Canvas | Dirty tiles once settled | Hashing, first pass | Writing them, `shm` | Writing them, `direct` |
+|---|---|---|---|---|
+| 1280×798 | 1 | 0.004 → 0.004 ms | 0.029 → 0.029 ms | 0.049 → 0.051 ms |
+| 1917×1071 | 2 | 0.008 → 0.009 ms | 0.055 → 0.055 ms | 0.106 → 0.107 ms |
+| 3834×2142 | 2 | 0.008 → 0.008 ms | 0.056 → 0.057 ms | 0.077 → 0.080 ms |
+
+With 8 threads (`ETUI_THREADS=8`, 16 runs), the 4K canvas took 1.09 ms to hash, 3.76 ms to
+write to shared memory and 2.48 ms to write `direct`.
+
+With `ETUI_THREADS=1` the new code was as fast as the old within the noise, except when
+writing the 1280×798 canvas to shared memory: 2.55 ms instead of 1.68 ms. That depends on
+where the tile buffer happens to lie in memory, not on the threads. The kernel copies each
+tile into page-aligned memory, and the same pass took about 2.5 ms from a buffer that
+started 16 bytes before a page boundary and about 1.6 ms from one at another offset. The
+old code kept one buffer for the life of the process and was exposed in the same way; in
+these runs its buffer happened to lie well. In a trial, a page-aligned buffer took 1.57 ms.
 
 ## Limitations
 
@@ -371,13 +470,13 @@ from eight about 4 ms. The renderer writes them on one thread.
   no platform font provider.
 - **A change that covers the canvas costs the whole canvas.** Scrolling a list that fills
   the window, dragging a large window and resizing redraw, hash and send every tile. At 4K
-  that is about 8 ms to rasterise and hash and 16–21 ms to write the tiles to shared
-  memory, on one thread.
-- **A shape more than 8192 px long is not drawn,** and neither is anything egui batches
-  with it, even when only a small part of it is on screen: the rasteriser leaves out a
-  mesh that large. A rectangle 9000 px tall that was mostly off screen was enough. Which
-  neighbours go missing with it may differ between a partial and a full redraw, because
-  the two batch shapes differently.
+  that is about 5.5 ms to rasterise on one thread, then about 1.7 ms to hash and 6 ms to
+  write the tiles to shared memory on 4 threads (3.4 ms for `direct`).
+- **Clipping a wide mesh changes a few pixels.** A mesh more than 4096 px across is drawn
+  in clipped pieces, and a partial and a full redraw can clip different meshes because
+  egui batches shapes differently. In the tests, text and anti-aliased geometry differed
+  by at most 2 of 255 per channel. One pixel of a long thin line has been seen off by 4 of
+  255, and a hard diagonal edge (no feathering) can move by a whole pixel in places.
 - **`direct` is heavy.** It writes about 50 times the bytes of `shm`. Scrolling and window
   drags reach 25–40 KB per frame, which is fine locally and slow over a thin SSH link.
 - **Size caps.** Cells are capped at 128 px and the canvas at 8192 px per side. A larger
@@ -404,7 +503,11 @@ cargo fmt --check
 
 The unit tests cover the parser (with byte sequences recorded from kitty), the translator,
 geometry, the restore sequence, tiles, encoders, the shared memory round trip, pacing and
-the rasteriser.
+the rasteriser. For the threads they check that several threads give the same hashes and
+the same bytes as one, that a shared memory failure in the middle of a threaded frame still
+sends every tile and falls back to `direct`, and that once the exit cleanup has run while
+four threads were writing objects, none is left and none can be created. The tests that
+create shared memory objects take turns, so that each can tell which names come next.
 
 `tests/partial_redraw.rs` drives egui's own demo, and a second UI made of the awkward cases,
 through a few hundred passes of scripted input. It paints every pass twice, with partial
@@ -422,6 +525,11 @@ cargo run --release -p etui-kitty --example render_png -- --bench --full
 ```
 
 `--full` redraws the whole canvas on every pass, as `ETUI_PARTIAL=0` does.
+
+`--bench` prints a second table that times hashing and writing the tiles over both
+transports, for the hover pass and for a pass that redraws every tile. It uses as many
+threads as the renderer would, so `ETUI_THREADS=1` gives the one-thread figures. Its shared
+memory objects are unlinked after each pass without being read.
 
 The scripts in `scripts/` drive a real kitty under Xvfb. They need Xvfb, kitty, ImageMagick 7
 and xdotool (taken from `nix shell nixpkgs#xdotool` when it is not on `PATH`). They only use
